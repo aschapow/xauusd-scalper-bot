@@ -6,7 +6,7 @@
 #
 #  1. Python-Umgebung (.venv) + Pakete für den Bot
 #  2. Wine + Prefix der MetaTrader-5-App finden
-#  3. Windows-Python 3.11 in den MT5-Prefix installieren (still, ohne Klicks)
+#  3. Windows-Python 3.11 (64-Bit, embeddable) in den MT5-Prefix entpacken
 #  4. MetaTrader5-Paket im Windows-Python installieren
 #  5. Gefundene Pfade in .mt5_paths speichern (für start.sh)
 #
@@ -17,8 +17,11 @@ set -euo pipefail
 cd "$(dirname "$0")"
 PROJECT_DIR="$(pwd)"
 PY_VERSION="3.11.9"
-PY_INSTALLER="python-${PY_VERSION}-amd64.exe"
-PY_URL="https://www.python.org/ftp/python/${PY_VERSION}/${PY_INSTALLER}"
+# Embeddable-Paket (reines 64-Bit, kein Installer): Das Wine der MT5-App ist
+# 64-Bit-only, der normale Python-Installer ist aber ein 32-Bit-Programm.
+PY_ZIP="python-${PY_VERSION}-embed-amd64.zip"
+PY_URL="https://www.python.org/ftp/python/${PY_VERSION}/${PY_ZIP}"
+GET_PIP_URL="https://bootstrap.pypa.io/get-pip.py"
 
 green() { printf "\033[1;32m%s\033[0m\n" "$*"; }
 yellow() { printf "\033[1;33m%s\033[0m\n" "$*"; }
@@ -96,40 +99,39 @@ else
 fi
 
 # -----------------------------------------------------------------------------
-find_wine_python() {
-    find "$WINEPREFIX/drive_c" -maxdepth 9 -ipath "*Python3*" -iname python.exe 2>/dev/null \
-        | grep -iv -e venv -e "Lib/" | head -n 1 || true
-}
-
-step "4/5  Windows-Python im MT5-Prefix"
-WINE_PY="$(find_wine_python)"
-if [ -z "$WINE_PY" ]; then
-    mkdir -p .cache
-    if [ ! -f ".cache/$PY_INSTALLER" ]; then
-        yellow "Lade $PY_INSTALLER herunter ..."
-        curl -fL --progress-bar -o ".cache/$PY_INSTALLER" "$PY_URL"
+step "4/5  Windows-Python (64-Bit) im MT5-Prefix"
+PY_DIR="$WINEPREFIX/drive_c/Python311"
+WINE_PY="$PY_DIR/python.exe"
+mkdir -p .cache
+if [ ! -f "$WINE_PY" ]; then
+    if [ ! -f ".cache/$PY_ZIP" ]; then
+        yellow "Lade $PY_ZIP herunter ..."
+        curl -fL --progress-bar -o ".cache/$PY_ZIP" "$PY_URL"
     fi
-    yellow "Installiere Windows-Python $PY_VERSION in den MT5-Prefix (dauert 1-3 Minuten) ..."
-    "$WINE" ".cache/$PY_INSTALLER" /quiet InstallAllUsers=0 PrependPath=1 Include_test=0 \
-        Include_doc=0 Include_tcltk=0 Include_launcher=0 Shortcuts=0 || true
-    WINE_PY="$(find_wine_python)"
+    yellow "Entpacke Python nach C:\\Python311 ..."
+    mkdir -p "$PY_DIR"
+    unzip -q -o ".cache/$PY_ZIP" -d "$PY_DIR"
 fi
-if [ -z "$WINE_PY" ]; then
-    red "Windows-Python konnte nicht automatisch installiert werden."
-    yellow "Starte den Installer jetzt mit Oberfläche - bitte 'Add python.exe to PATH' anhaken"
-    yellow "und auf 'Install Now' klicken:"
-    "$WINE" ".cache/$PY_INSTALLER" || true
-    WINE_PY="$(find_wine_python)"
-    if [ -z "$WINE_PY" ]; then
-        red "Immer noch kein python.exe im Prefix gefunden - Abbruch."
-        exit 1
+# 'import site' aktivieren, damit pip und installierte Pakete gefunden werden
+for pth in "$PY_DIR"/python*._pth; do
+    if [ -f "$pth" ]; then
+        sed -i.bak 's/^#[[:space:]]*import site/import site/' "$pth"
+        rm -f "$pth.bak"
     fi
+done
+if ! "$WINE" "$WINE_PY" -c "import sys; print('Windows-Python', sys.version.split()[0], sys.platform)"; then
+    red "Windows-Python startet im MT5-Wine nicht - Ausgabe siehe oben."
+    exit 1
 fi
 green "OK: Windows-Python = $WINE_PY"
 
-step "5/5  MetaTrader5-Paket im Windows-Python installieren"
-"$WINE" "$WINE_PY" -m pip install --quiet --upgrade pip || true
-"$WINE" "$WINE_PY" -m pip install --quiet MetaTrader5
+step "5/5  pip + MetaTrader5-Paket im Windows-Python installieren"
+if ! "$WINE" "$WINE_PY" -m pip --version >/dev/null 2>&1; then
+    yellow "Installiere pip ..."
+    curl -fsSL -o ".cache/get-pip.py" "$GET_PIP_URL"
+    "$WINE" "$WINE_PY" ".cache/get-pip.py" --no-warn-script-location --quiet
+fi
+"$WINE" "$WINE_PY" -m pip install --quiet --no-warn-script-location MetaTrader5
 "$WINE" "$WINE_PY" -c "import MetaTrader5 as m; print('MetaTrader5', m.__version__)"
 green "OK: MetaTrader5-Paket installiert"
 
