@@ -1,0 +1,524 @@
+"""
+strategy.py - Asynchrone Tick-Verarbeitung & Micro-Breakout/Momentum-Strategie.
+
+Logik:
+  * Rollierendes Fenster der letzten N Sekunden (BREAKOUT_WINDOW_SEC).
+  * Hoch = höchster Ask, Tief = niedrigster Bid im Fenster (O(1) amortisiert
+    über monotone Deques - keine Schleife über das Fenster pro Tick).
+  * Ask > Hoch + Puffer  -> BUY  Bracket-Order (SL/TP im selben Request)
+  * Bid < Tief - Puffer  -> SELL Bracket-Order
+  * Filter: Warm-up (Fenster gefüllt), Mindest-Spanne, Max-Spread, Cooldown,
+    max. offene Positionen, Tagesverlust-Limit.
+  * Optionaler Trailing Stop, der bei jedem Tick lokal berechnet und nur bei
+    echter Verbesserung (TRAILING_STEP) an MT5 gesendet wird.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from typing import Any
+
+from logger import fmt_ms, fmt_money, get_logger
+from mt5_bridge import C, BridgeError, MT5Bridge
+
+log = get_logger("strategy")
+tlog = get_logger("trade")
+
+
+# =============================================================================
+#  Breakout-Detektor
+# =============================================================================
+class BreakoutDetector:
+    """Rollierendes Hoch/Tief über ein Zeitfenster mit monotonen Deques."""
+
+    def __init__(self, window_sec: float, buffer: float, min_range: float, min_ticks: int) -> None:
+        self.window_ms = int(window_sec * 1000)
+        self.buffer = buffer
+        self.min_range = min_range
+        self.min_ticks = min_ticks
+        self._ticks: deque[int] = deque()                 # Zeitstempel aller Ticks im Fenster
+        self._max_ask: deque[tuple[int, float]] = deque()  # absteigend
+        self._min_bid: deque[tuple[int, float]] = deque()  # aufsteigend
+        self._first_ms: int | None = None
+
+    @property
+    def high(self) -> float | None:
+        return self._max_ask[0][1] if self._max_ask else None
+
+    @property
+    def low(self) -> float | None:
+        return self._min_bid[0][1] if self._min_bid else None
+
+    @property
+    def count(self) -> int:
+        return len(self._ticks)
+
+    def warm(self, now_ms: int) -> bool:
+        return (self._first_ms is not None and now_ms - self._first_ms >= self.window_ms
+                and len(self._ticks) >= self.min_ticks)
+
+    def _evict(self, now_ms: int) -> None:
+        cutoff = now_ms - self.window_ms
+        while self._ticks and self._ticks[0] < cutoff:
+            self._ticks.popleft()
+        while self._max_ask and self._max_ask[0][0] < cutoff:
+            self._max_ask.popleft()
+        while self._min_bid and self._min_bid[0][0] < cutoff:
+            self._min_bid.popleft()
+
+    def update(self, t_ms: int, bid: float, ask: float) -> str | None:
+        """Prüft den neuen Tick gegen das Fenster DAVOR und nimmt ihn danach auf.
+        Rückgabe: "BUY", "SELL" oder None."""
+        if self._first_ms is None:
+            self._first_ms = t_ms
+        self._evict(t_ms)
+
+        signal = None
+        hi, lo = self.high, self.low
+        if hi is not None and lo is not None and self.warm(t_ms) and (hi - lo) >= self.min_range:
+            if ask > hi + self.buffer:
+                signal = "BUY"
+            elif bid < lo - self.buffer:
+                signal = "SELL"
+
+        self._ticks.append(t_ms)
+        while self._max_ask and self._max_ask[-1][1] <= ask:
+            self._max_ask.pop()
+        self._max_ask.append((t_ms, ask))
+        while self._min_bid and self._min_bid[-1][1] >= bid:
+            self._min_bid.pop()
+        self._min_bid.append((t_ms, bid))
+        return signal
+
+    def reset(self) -> None:
+        """Nach einem Einstieg neu aufbauen, damit derselbe Ausbruch nicht erneut triggert."""
+        self._ticks.clear()
+        self._max_ask.clear()
+        self._min_bid.clear()
+        self._first_ms = None
+
+
+# =============================================================================
+#  Statistik
+# =============================================================================
+@dataclass
+class ClosedTrade:
+    ticket: int
+    side: str
+    volume: float
+    entry: float
+    exit: float
+    profit: float
+    opened: datetime
+    closed: datetime
+    reason: str
+
+
+@dataclass
+class LatencyStats:
+    last: float = 0.0
+    total: float = 0.0
+    count: int = 0
+    best: float = float("inf")
+    worst: float = 0.0
+
+    def add(self, ms: float) -> None:
+        self.last = ms
+        self.total += ms
+        self.count += 1
+        self.best = min(self.best, ms)
+        self.worst = max(self.worst, ms)
+
+    @property
+    def avg(self) -> float:
+        return self.total / self.count if self.count else 0.0
+
+
+@dataclass
+class EngineState:
+    started: datetime = field(default_factory=datetime.now)
+    ticks: int = 0
+    signals: int = 0
+    skipped: dict[str, int] = field(default_factory=dict)
+    last_tick: Any = None
+    last_tick_local: float = 0.0
+    account: Any = None
+    positions: list = field(default_factory=list)
+    closed: list[ClosedTrade] = field(default_factory=list)
+    realized_today: float = 0.0
+    today: date = field(default_factory=date.today)
+    order_latency: LatencyStats = field(default_factory=LatencyStats)
+    tick_to_order: LatencyStats = field(default_factory=LatencyStats)
+    poll_latency: LatencyStats = field(default_factory=LatencyStats)
+    tick_rate: float = 0.0
+    status: str = "starte ..."
+    halted_reason: str = ""
+
+    def skip(self, reason: str) -> None:
+        self.skipped[reason] = self.skipped.get(reason, 0) + 1
+
+
+# =============================================================================
+#  Scalping-Engine
+# =============================================================================
+class ScalpingEngine:
+    def __init__(self, cfg: Any, bridge: MT5Bridge) -> None:
+        self.cfg = cfg
+        self.bridge = bridge
+        self.state = EngineState()
+        self.detector = BreakoutDetector(cfg.breakout_window_sec, cfg.breakout_buffer,
+                                         cfg.min_range, cfg.min_ticks_in_window)
+        self.sl_dist = 0.0
+        self.tp_dist = 0.0
+        self._stop = asyncio.Event()
+        self._order_in_flight = False
+        self._modify_in_flight: set[int] = set()
+        self._cooldown_until = 0.0
+        self._known_positions: dict[int, Any] = {}
+        self._open_meta: dict[int, dict] = {}
+        self._tasks: list[asyncio.Task] = []
+        self._bg: set[asyncio.Task] = set()
+        self._last_trail_sent: dict[int, float] = {}
+        self._recorded: set[int] = set()
+
+    # --- Lebenszyklus --------------------------------------------------------
+    async def start(self) -> None:
+        spec = self.bridge.spec
+        assert spec is not None, "prepare_symbol() muss vorher laufen"
+        self.sl_dist, self.tp_dist = self.cfg.resolve_distances(spec.point)
+        min_d = (spec.stops_level + 2) * spec.point
+        if self.sl_dist < min_d or self.tp_dist < min_d:
+            log.warning("SL/TP kleiner als Broker-Mindestabstand (%.2f) - wird automatisch angehoben", min_d)
+        log.info("Bracket: SL %.2f (%d pts) | TP %.2f (%d pts) | Lot %.2f | Trailing %s",
+                 self.sl_dist, round(self.sl_dist / spec.point), self.tp_dist, round(self.tp_dist / spec.point),
+                 self.bridge.norm_volume(self.cfg.lot_size),
+                 f"an (Start {self.cfg.trailing_start:.2f}, Abstand {self.cfg.trailing_distance:.2f})"
+                 if self.cfg.trailing_enabled else "aus")
+        log.info("Strategie: Breakout %.0fs-Fenster | Puffer %.2f | Min-Spanne %.2f | Cooldown %.0fs | "
+                 "Max-Spread %.0f pts", self.cfg.breakout_window_sec, self.cfg.breakout_buffer,
+                 self.cfg.min_range, self.cfg.cooldown_sec, self.cfg.max_spread_points)
+
+        # Bereits offene Bot-Positionen übernehmen (z. B. nach Neustart)
+        existing = await self.bridge.positions(magic_only=True)
+        for p in existing:
+            self._known_positions[p.ticket] = p
+            self._open_meta[p.ticket] = {"opened": datetime.fromtimestamp(p.time_msc / 1000)}
+            log.warning("Übernehme offene Position #%d (%s %.2f @ %.2f, SL %.2f, TP %.2f)",
+                        p.ticket, "BUY" if p.type == C.POSITION_TYPE_BUY else "SELL",
+                        p.volume, p.price_open, p.sl, p.tp)
+            await self.bridge.ensure_protected(p.ticket, "", p.sl, p.tp)
+
+        self.state.account = await self.bridge.account()
+        self.state.status = f"Warm-up ({self.cfg.breakout_window_sec:.0f}s Fenster)"
+        self._tasks = [
+            asyncio.create_task(self._tick_loop(), name="tick-loop"),
+            asyncio.create_task(self._position_loop(), name="position-loop"),
+            asyncio.create_task(self._account_loop(), name="account-loop"),
+        ]
+
+    async def run_until_stopped(self) -> None:
+        stop_waiter = asyncio.create_task(self._stop.wait())
+        done, _ = await asyncio.wait([stop_waiter, *self._tasks], return_when=asyncio.FIRST_COMPLETED)
+        for t in done:
+            if t is not stop_waiter and t.exception():
+                raise t.exception()  # type: ignore[misc]
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    async def shutdown(self) -> None:
+        self._stop.set()
+        for t in self._tasks:
+            t.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        if self._bg:
+            await asyncio.wait(self._bg, timeout=5)
+        if self.cfg.close_on_exit:
+            for p in await self.bridge.positions(magic_only=True):
+                log.warning("CLOSE_ON_EXIT: schließe #%d", p.ticket)
+                await self.bridge.close_position(p)
+        else:
+            open_pos = await self.bridge.positions(magic_only=True)
+            if open_pos:
+                log.info("%d Position(en) bleiben offen - durch SL/TP serverseitig geschützt", len(open_pos))
+        await self._sync_positions()
+
+    def _spawn(self, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
+        task.add_done_callback(self._report_task_error)
+
+    @staticmethod
+    def _report_task_error(task: asyncio.Task) -> None:
+        if not task.cancelled() and task.exception():
+            log.error("Hintergrund-Task fehlgeschlagen: %r", task.exception())
+
+    # --- Tick-Loop -----------------------------------------------------------
+    async def _tick_loop(self) -> None:
+        interval = self.cfg.tick_poll_interval_ms / 1000
+        spec = self.bridge.spec
+        assert spec is not None
+        last_key = None
+        rate_window: deque[float] = deque()
+        stale_warned = False
+        errors = 0
+        while not self._stop.is_set():
+            t_poll = time.perf_counter_ns()
+            try:
+                tick = await self.bridge.tick()
+                errors = 0
+            except BridgeError as exc:
+                errors += 1
+                log.error("Tick-Abfrage fehlgeschlagen (%d): %s", errors, exc)
+                if errors >= 20:
+                    raise
+                await asyncio.sleep(min(2.0, 0.1 * errors))
+                continue
+            t_recv = time.perf_counter_ns()
+            self.state.poll_latency.add((t_recv - t_poll) / 1e6)
+
+            if tick is not None and tick.bid > 0 and tick.ask > 0:
+                key = (tick.time_msc, tick.bid, tick.ask)
+                if key != last_key:
+                    last_key = key
+                    now = time.monotonic()
+                    stale_warned = False
+                    self.state.ticks += 1
+                    self.state.last_tick = tick
+                    self.state.last_tick_local = now
+                    rate_window.append(now)
+                    while rate_window and rate_window[0] < now - 5:
+                        rate_window.popleft()
+                    self.state.tick_rate = len(rate_window) / 5
+                    self._on_tick(tick, t_recv)
+                elif not stale_warned and self.state.last_tick_local and \
+                        time.monotonic() - self.state.last_tick_local > 60:
+                    stale_warned = True
+                    log.warning("Seit 60s kein neuer Tick - Markt geschlossen oder Verbindung verloren?")
+                    self.state.status = "keine Ticks"
+
+            if interval > 0:
+                await asyncio.sleep(interval)
+            else:
+                await asyncio.sleep(0)
+
+    def _on_tick(self, tick: Any, t_recv_ns: int) -> None:
+        """Hot Path - synchron, ohne await. Orders werden als Task abgesetzt."""
+        signal = self.detector.update(tick.time_msc, tick.bid, tick.ask)
+
+        if self.cfg.trailing_enabled and self._known_positions:
+            self._trail(tick)
+
+        if not self.detector.warm(tick.time_msc):
+            return
+        if self.state.status.startswith("Warm-up") or self.state.status == "keine Ticks":
+            self.state.status = "aktiv - warte auf Ausbruch"
+        if signal is None:
+            return
+
+        self.state.signals += 1
+        reason = self._entry_blocker(tick)
+        if reason:
+            self.state.skip(reason)
+            log.debug("Signal %s verworfen: %s", signal, reason)
+            return
+
+        self._order_in_flight = True
+        t_signal = time.perf_counter_ns()
+        hi, lo = self.detector.high, self.detector.low
+        log.info("[%s]⚡ %s-Ausbruch[/%s] Bid %.2f / Ask %.2f | Fenster H %.2f L %.2f | Signal nach %s",
+                 signal.lower(), signal, signal.lower(), tick.bid, tick.ask, hi, lo,
+                 fmt_ms((t_signal - t_recv_ns) / 1e6))
+        self._spawn(self._execute(signal, tick, t_recv_ns))
+
+    def _entry_blocker(self, tick: Any) -> str | None:
+        spec = self.bridge.spec
+        assert spec is not None
+        if self.state.halted_reason:
+            return "gestoppt"
+        if self._order_in_flight:
+            return "Order läuft"
+        if len(self.state.positions) >= self.cfg.max_open_positions:
+            return "Max Positionen"
+        if time.monotonic() < self._cooldown_until:
+            return "Cooldown"
+        spread_pts = (tick.ask - tick.bid) / spec.point
+        if spread_pts > self.cfg.max_spread_points:
+            return "Spread zu hoch"
+        return None
+
+    async def _execute(self, side: str, tick: Any, t_recv_ns: int) -> None:
+        try:
+            outcome = await self.bridge.open_bracket(side, tick.bid, tick.ask, self.sl_dist, self.tp_dist)
+            t_done = time.perf_counter_ns()
+            total_ms = (t_done - t_recv_ns) / 1e6
+            if not outcome.ok:
+                tlog.error("[%s]%s[/%s] abgelehnt: %s (%s) | Tick → Antwort %s",
+                           side.lower(), side, side.lower(), outcome.retcode, outcome.comment, fmt_ms(total_ms))
+                self.state.skip(f"Reject {outcome.retcode}")
+                self._cooldown_until = time.monotonic() + max(2.0, self.cfg.cooldown_sec / 2)
+                return
+
+            self.state.order_latency.add(outcome.send_ms)
+            self.state.tick_to_order.add(total_ms)
+            digits = self.bridge.spec.digits if self.bridge.spec else 2
+            tlog.info("[%s]✔ %s %.2f %s @ %.*f[/%s] SL %.*f TP %.*f | #%d | "
+                      "Tick empfangen → Order platziert in %s (order_send %s%s)",
+                      side.lower(), side, outcome.volume, self.bridge.symbol, digits, outcome.price, side.lower(),
+                      digits, outcome.sl, digits, outcome.tp, outcome.ticket, fmt_ms(total_ms),
+                      fmt_ms(outcome.send_ms), f", {outcome.attempts} Versuche" if outcome.attempts > 1 else "")
+
+            self._open_meta[outcome.ticket] = {"opened": datetime.now(), "side": side}
+            self._cooldown_until = time.monotonic() + self.cfg.cooldown_sec
+            self.detector.reset()
+            self.state.status = "Position offen"
+
+            if not await self.bridge.ensure_protected(outcome.ticket, side, outcome.sl, outcome.tp):
+                tlog.critical("Position #%d wurde aus Sicherheitsgründen geschlossen", outcome.ticket)
+            await self._sync_positions()
+        except BridgeError as exc:
+            tlog.error("Order-Ausführung fehlgeschlagen: %s", exc)
+            self._cooldown_until = time.monotonic() + self.cfg.cooldown_sec
+        finally:
+            self._order_in_flight = False
+
+    # --- Trailing Stop -------------------------------------------------------
+    def _trail(self, tick: Any) -> None:
+        cfg = self.cfg
+        spec = self.bridge.spec
+        assert spec is not None
+        min_gap = (spec.stops_level + 1) * spec.point
+        for ticket, p in self._known_positions.items():
+            if ticket in self._modify_in_flight:
+                continue
+            current_sl = max(p.sl, self._last_trail_sent.get(ticket, 0.0)) if p.type == C.POSITION_TYPE_BUY \
+                else min(p.sl or float("inf"), self._last_trail_sent.get(ticket, float("inf")))
+            if p.type == C.POSITION_TYPE_BUY:
+                if tick.bid - p.price_open < cfg.trailing_start:
+                    continue
+                new_sl = round(tick.bid - cfg.trailing_distance, spec.digits)
+                if tick.bid - new_sl < min_gap or new_sl < current_sl + cfg.trailing_step:
+                    continue
+            else:
+                if p.price_open - tick.ask < cfg.trailing_start:
+                    continue
+                new_sl = round(tick.ask + cfg.trailing_distance, spec.digits)
+                if new_sl - tick.ask < min_gap or new_sl > current_sl - cfg.trailing_step:
+                    continue
+            self._modify_in_flight.add(ticket)
+            self._last_trail_sent[ticket] = new_sl
+            self._spawn(self._send_trail(ticket, p, new_sl))
+
+    async def _send_trail(self, ticket: int, p: Any, new_sl: float) -> None:
+        try:
+            t0 = time.perf_counter_ns()
+            retcode = await self.bridge.modify_sltp(ticket, new_sl, p.tp)
+            if retcode == C.TRADE_RETCODE_DONE:
+                p.sl = new_sl
+                locked = (new_sl - p.price_open) if p.type == C.POSITION_TYPE_BUY else (p.price_open - new_sl)
+                tlog.info("↻ Trailing #%d: SL → %.2f (gesichert %+.2f USD/oz) in %s",
+                          ticket, new_sl, locked, fmt_ms((time.perf_counter_ns() - t0) / 1e6))
+            elif retcode == C.TRADE_RETCODE_POSITION_CLOSED:
+                # Position wurde serverseitig (SL/TP) geschlossen - nicht weiter trailen
+                self._known_positions.pop(ticket, None)
+                self._spawn(self._record_closed(p))
+            else:
+                self._last_trail_sent.pop(ticket, None)
+        finally:
+            self._modify_in_flight.discard(ticket)
+
+    # --- Positionen & Konto --------------------------------------------------
+    async def _position_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                await self._sync_positions()
+            except BridgeError as exc:
+                log.error("Positions-Abfrage fehlgeschlagen: %s", exc)
+            await asyncio.sleep(0.25)
+
+    async def _sync_positions(self) -> None:
+        all_pos = await self.bridge.positions()
+        mine = {p.ticket: p for p in all_pos if p.magic == self.cfg.magic_number}
+        self.state.positions = all_pos
+
+        for ticket, p in mine.items():
+            if ticket in self._recorded:
+                continue
+            old = self._known_positions.get(ticket)
+            if old is not None and ticket in self._last_trail_sent:
+                # Lokale Trailing-Info nicht durch veraltete Server-Daten überschreiben
+                if (p.type == C.POSITION_TYPE_BUY and p.sl < old.sl) or \
+                   (p.type == C.POSITION_TYPE_SELL and old.sl and p.sl > old.sl):
+                    p.sl = old.sl
+            self._known_positions[ticket] = p
+
+        for ticket in [t for t in self._known_positions if t not in mine]:
+            gone = self._known_positions.pop(ticket)
+            self._last_trail_sent.pop(ticket, None)
+            self._spawn(self._record_closed(gone))
+
+        if not mine and self.state.status == "Position offen":
+            self.state.status = "aktiv - warte auf Ausbruch"
+
+    async def _record_closed(self, p: Any) -> None:
+        if p.ticket in self._recorded:
+            return
+        self._recorded.add(p.ticket)
+        result = None
+        for _ in range(20):  # Deal kann einige ms nach dem Schließen erscheinen
+            result = await self.bridge.position_result(p.ticket)
+            if result:
+                break
+            await asyncio.sleep(0.1)
+        side = "BUY" if p.type == C.POSITION_TYPE_BUY else "SELL"
+        if result is None:
+            result = {"profit": p.profit, "exit_price": p.price_current, "comment": "?",
+                      "exit_time_msc": int(time.time() * 1000)}
+        meta = self._open_meta.pop(p.ticket, {})
+        comment = str(result.get("comment") or "").lower()
+        reason = "TP" if "tp" in comment else "SL" if "sl" in comment else "Close"
+        trade = ClosedTrade(p.ticket, side, p.volume, p.price_open, result["exit_price"], result["profit"],
+                            meta.get("opened", datetime.now()), datetime.now(), reason)
+        self.state.closed.append(trade)
+        self._roll_day()
+        self.state.realized_today += trade.profit
+        currency = getattr(self.state.account, "currency", "")
+        tlog.info("■ Geschlossen #%d %s %.2f @ %.2f → %.2f [%s] | P&L %s | Heute %s",
+                  p.ticket, side, p.volume, p.price_open, trade.exit, reason,
+                  fmt_money(trade.profit, currency), fmt_money(self.state.realized_today, currency))
+        self._cooldown_until = max(self._cooldown_until, time.monotonic() + self.cfg.cooldown_sec)
+        self._check_daily_limit()
+
+    def _roll_day(self) -> None:
+        today = date.today()
+        if today != self.state.today:
+            self.state.today = today
+            self.state.realized_today = 0.0
+            if self.state.halted_reason.startswith("Tagesverlust"):
+                self.state.halted_reason = ""
+                log.info("Neuer Handelstag - Tagesverlust-Limit zurückgesetzt")
+
+    def _check_daily_limit(self) -> None:
+        limit = self.cfg.daily_loss_limit
+        if limit > 0 and self.state.realized_today <= -limit and not self.state.halted_reason:
+            self.state.halted_reason = f"Tagesverlust-Limit {limit:.2f} erreicht"
+            self.state.status = "GESTOPPT"
+            log.warning("[lvl.warning]%s - keine neuen Einstiege bis morgen[/lvl.warning]",
+                        self.state.halted_reason)
+
+    async def _account_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.state.account = await self.bridge.account()
+                term = await self.bridge.terminal()
+                if term is not None and not getattr(term, "connected", True):
+                    self.state.status = "Terminal getrennt!"
+                self._roll_day()
+            except BridgeError as exc:
+                log.error("Konto-Abfrage fehlgeschlagen: %s", exc)
+            await asyncio.sleep(self.cfg.account_refresh_sec)
