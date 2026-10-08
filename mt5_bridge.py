@@ -109,6 +109,23 @@ class BridgeError(RuntimeError):
     """Verbindungs- oder Initialisierungsfehler der MT5-Brücke."""
 
 
+def call_compat(mt5: Any, method: str, args: list | tuple, kwargs: dict) -> Any:
+    """Ruft eine MT5-Funktion auf und gleicht Versionsunterschiede aus.
+
+    Neuere MetaTrader5-Pakete lehnen den Request-Dict als Positionsargument ab
+    (last_error = (-2, 'Unnamed arguments not allowed')), ältere erwarten genau
+    das. Der Fehler tritt vor jedem Kontakt zum Terminal auf, daher ist der
+    erneute Versuch mit **request sicher (keine doppelte Order)."""
+    fn = getattr(mt5, method)
+    result = fn(*args, **kwargs)
+    if (result is None and method in ("order_send", "order_check", "order_calc_margin")
+            and len(args) == 1 and isinstance(args[0], dict) and not kwargs):
+        err = mt5.last_error()
+        if err and err[0] == -2:
+            result = fn(**args[0])
+    return result
+
+
 # =============================================================================
 #  Serialisierung (namedtuple / rpyc-netref / dict  ->  SimpleNamespace)
 # =============================================================================
@@ -263,7 +280,7 @@ class _BridgeRequestHandler(socketserver.StreamRequestHandler):
                     result: Any = True
                 else:
                     with self.lock:
-                        result = getattr(self.mt5, method)(*req.get("a", []), **req.get("k", {}))
+                        result = call_compat(self.mt5, method, req.get("a", []), req.get("k", {}))
                 resp = {"id": req_id, "r": to_plain(result), "e": None}
             except Exception as exc:
                 resp = {"id": req_id, "r": None, "e": f"{type(exc).__name__}: {exc}"}
@@ -574,7 +591,11 @@ class MT5Bridge:
     # --- Low-Level ---------------------------------------------------------
     async def call(self, method: str, *args: Any, **kwargs: Any) -> Any:
         loop = self._loop or asyncio.get_running_loop()
-        fn = getattr(self.api, method)
+        api = self.api
+        if self.backend == "native":
+            return await loop.run_in_executor(self._executor,
+                                              lambda: to_ns(call_compat(api, method, args, kwargs)))
+        fn = getattr(api, method)
         return await loop.run_in_executor(self._executor, lambda: to_ns(fn(*args, **kwargs)))
 
     async def _last_error(self) -> str:
