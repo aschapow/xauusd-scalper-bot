@@ -643,21 +643,28 @@ class MT5Bridge:
 
     async def _initialize(self) -> None:
         cfg = self.cfg
-        kwargs: dict[str, Any] = {"timeout": cfg.mt5_timeout_ms}
-        if cfg.mt5_terminal_path and self.backend != "socket":
-            kwargs["path"] = cfg.mt5_terminal_path
-        if cfg.mt5_login and self.backend != "socket":
-            kwargs.update(login=cfg.mt5_login, password=cfg.mt5_password, server=cfg.mt5_server)
-
         if self.backend != "socket":
+            kwargs: dict[str, Any] = {"timeout": cfg.mt5_timeout_ms}
+            if cfg.mt5_terminal_path:
+                kwargs["path"] = cfg.mt5_terminal_path
             ok = await self.call("initialize", **kwargs)
             if not ok:
                 raise BridgeError(f"initialize() fehlgeschlagen: {await self._last_error()}")
-        elif cfg.mt5_login:
-            ok = await self.call("login", cfg.mt5_login, password=cfg.mt5_password, server=cfg.mt5_server,
-                                 timeout=cfg.mt5_timeout_ms)
-            if not ok:
-                raise BridgeError(f"login() fehlgeschlagen: {await self._last_error()}")
+
+        # Nur einloggen, wenn ein ANDERES Konto aktiv ist: Jeder Login gilt in MT5
+        # als Kontowechsel und schaltet "Algo-Handel" standardmäßig wieder AUS.
+        if cfg.mt5_login:
+            current = await self.call("account_info")
+            if current is not None and int(getattr(current, "login", 0)) == int(cfg.mt5_login):
+                log.debug("Konto %s bereits eingeloggt - kein erneuter Login", cfg.mt5_login)
+            else:
+                log.info("Logge Konto %s @ %s ein ...", cfg.mt5_login, cfg.mt5_server)
+                ok = await self.call("login", cfg.mt5_login, password=cfg.mt5_password,
+                                     server=cfg.mt5_server, timeout=cfg.mt5_timeout_ms)
+                if not ok:
+                    raise BridgeError(f"login() fehlgeschlagen: {await self._last_error()}")
+                log.warning("Konto gewechselt - MT5 schaltet dabei ggf. 'Algo-Handel' aus. "
+                            "Button prüfen und Bot neu starten, falls Orders abgelehnt werden.")
 
         term = await self.call("terminal_info")
         if term is None:
