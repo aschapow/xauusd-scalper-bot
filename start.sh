@@ -4,6 +4,8 @@
 #
 #    bash start.sh          # Brücke im Hintergrund, Bot mit Live-Dashboard
 #    bash start.sh --sim    # Nur Bot im Simulator (ohne MT5)
+#    bash start.sh --test   # Einzelner Test-Trade (BUY 0.01 Lot, 3 Minuten, dann schließen)
+#                           # weitere Optionen: --test --side SELL --minutes 1
 #
 #  Strg+C beendet den Bot UND die Brücke.
 # =============================================================================
@@ -21,8 +23,12 @@ if [ ! -x .venv/bin/python ]; then
     exit 1
 fi
 
+MODE="bot"
 if [ "${1:-}" = "--sim" ]; then
     MT5_BACKEND=sim exec .venv/bin/python main.py
+elif [ "${1:-}" = "--test" ]; then
+    MODE="test"
+    shift
 fi
 
 if [ ! -f .mt5_paths ]; then
@@ -83,4 +89,8 @@ else
     grep -E "MT5 verbunden|Lausche" logs/bridge.log || true
 fi
 
-MT5_BACKEND=socket .venv/bin/python main.py
+if [ "$MODE" = "test" ]; then
+    MT5_BACKEND=socket .venv/bin/python test_trade.py ${@+"$@"}
+else
+    MT5_BACKEND=socket .venv/bin/python main.py
+fi
