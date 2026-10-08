@@ -31,8 +31,9 @@ async def run(args: argparse.Namespace) -> int:
     except ConfigError as exc:
         console.print(f"[bold red]Konfigurationsfehler:[/bold red] {exc}")
         return 2
-    if args.lot is not None:
-        cfg = dataclasses.replace(cfg, lot_size=args.lot)
+    lot_max = str(args.lot).lower() == "max"
+    if not lot_max:
+        cfg = dataclasses.replace(cfg, lot_size=float(args.lot))
     log = setup_logging(cfg.log_level, cfg.log_file)
     side = args.side.upper()
 
@@ -55,16 +56,20 @@ async def run(args: argparse.Namespace) -> int:
             return 1
 
         tick = await bridge.tick()
+        volume = (await bridge.max_volume(side, tick.ask, cfg.margin_usage) if lot_max
+                  else bridge.norm_volume(cfg.lot_size))
         spread_pts = (tick.ask - tick.bid) / spec.point
         log.info("Test-Trade: %s %.2f Lot %s | SL %.2f / TP %.2f USD | Haltezeit %.1f min | Spread %.0f pts",
-                 side, bridge.norm_volume(cfg.lot_size), bridge.symbol, args.sl, args.tp, args.minutes, spread_pts)
+                 side, volume, bridge.symbol, args.sl, args.tp, args.minutes, spread_pts)
 
         t0 = time.perf_counter_ns()
-        outcome = await bridge.open_bracket(side, tick.bid, tick.ask, args.sl, args.tp)
+        outcome = await bridge.open_bracket(side, tick.bid, tick.ask, args.sl, args.tp, volume=volume)
         total_ms = (time.perf_counter_ns() - t0) / 1e6
         if not outcome.ok:
             log.error("Order abgelehnt: %s %s", outcome.retcode, outcome.comment)
-            if outcome.retcode == 10027:
+            if outcome.retcode == 10019:
+                log.error("-> Nicht genug Margin. Kleinere Lot-Größe oder MARGIN_USAGE senken.")
+            elif outcome.retcode == 10027:
                 log.error("-> 'Algo-Handel' in MT5 ist AUS. Button in der Toolbar anklicken (grün).")
             elif outcome.retcode == C.TRADE_RETCODE_MARKET_CLOSED:
                 log.error("-> Markt ist geschlossen.")
@@ -127,7 +132,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Einzelner Test-Trade mit automatischem Schließen")
     p.add_argument("--side", choices=["BUY", "SELL", "buy", "sell"], default="BUY")
     p.add_argument("--minutes", type=float, default=3.0, help="Haltezeit in Minuten (Standard 3)")
-    p.add_argument("--lot", type=float, default=0.01, help="Lot-Größe (Standard 0.01)")
+    p.add_argument("--lot", default="0.01", help="Lot-Größe (Standard 0.01) oder 'max' (aus freier Margin)")
     p.add_argument("--sl", type=float, default=5.0, help="Stop-Loss-Abstand in USD (Standard 5.00)")
     p.add_argument("--tp", type=float, default=5.0, help="Take-Profit-Abstand in USD (Standard 5.00)")
     args = p.parse_args()

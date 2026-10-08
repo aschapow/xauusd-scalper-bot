@@ -101,7 +101,7 @@ RAW_METHODS = (
     "initialize", "login", "shutdown", "last_error", "version",
     "terminal_info", "account_info",
     "symbols_get", "symbol_info", "symbol_info_tick", "symbol_select",
-    "positions_get", "order_send", "history_deals_get",
+    "positions_get", "order_send", "order_calc_margin", "history_deals_get",
 )
 
 
@@ -425,6 +425,9 @@ class SimAPI:
                                trade_contract_size=self.CONTRACT, trade_mode=C.SYMBOL_TRADE_MODE_FULL,
                                spread=int(round(self._spread / self.POINT)), currency_profit="USD",
                                description="Gold vs US Dollar (sim)")
+
+    def order_calc_margin(self, action: int, symbol: str, volume: float, price: float) -> float:
+        return round(volume * self.CONTRACT * price / 500, 2)
 
     def symbols_get(self, group: str = "*") -> list:
         return [self._symbol_ns()]
@@ -772,6 +775,24 @@ class MT5Bridge:
         decimals = max(0, -int(math.floor(math.log10(s.volume_step)))) if s.volume_step < 1 else 0
         return round(vol, decimals)
 
+    async def max_volume(self, side: str, price: float, usage: float, acc: Any = None) -> float:
+        """Größtmögliche Lot-Größe für `usage` (z. B. 0.9) der freien Margin.
+        Nutzt order_calc_margin() des Brokers (berücksichtigt Hebel und
+        Kontowährung); Fallback: Kontraktgröße * Preis / Hebel."""
+        assert self.spec is not None
+        acc = acc or await self.account()
+        if acc is None:
+            return self.spec.volume_min
+        order_type = C.ORDER_TYPE_BUY if side == "BUY" else C.ORDER_TYPE_SELL
+        margin_1lot = None
+        try:
+            margin_1lot = await self.call("order_calc_margin", order_type, self.symbol, 1.0, price)
+        except Exception as exc:
+            log.debug("order_calc_margin nicht verfügbar: %s", exc)
+        if not margin_1lot:
+            margin_1lot = self.spec.contract_size * price / max(int(getattr(acc, "leverage", 100) or 100), 1)
+        return self.norm_volume(float(acc.margin_free) * usage / float(margin_1lot))
+
     def min_stop_distance(self, spread: float) -> float:
         """Mindestabstand Einstieg->SL, damit der Broker die Stops akzeptiert.
         SL wird gegen die Gegenseite (Bid für BUY, Ask für SELL) geprüft,
@@ -789,14 +810,14 @@ class MT5Bridge:
         return self.norm_price(bid), self.norm_price(bid + sl_dist), self.norm_price(bid - tp_dist)
 
     async def open_bracket(self, side: str, bid: float, ask: float, sl_dist: float, tp_dist: float,
-                           max_attempts: int = 2) -> OrderOutcome:
+                           max_attempts: int = 2, volume: float | None = None) -> OrderOutcome:
         """Market-Order MIT SL & TP im selben Request (synchrone Bracket-Order).
 
         Bei Requote / Preisänderung wird genau einmal mit frischem Tick
         wiederholt. Ohne gültige SL/TP wird NIE gesendet."""
         assert self.spec is not None
         cfg = self.cfg
-        volume = self.norm_volume(cfg.lot_size)
+        volume = self.norm_volume(volume if volume else cfg.lot_size)
         filling = self._filling if self._filling is not None else C.ORDER_FILLING_FOK
         tried_fillings = {filling}
         outcome = OrderOutcome(False, 0, "nicht gesendet", side)

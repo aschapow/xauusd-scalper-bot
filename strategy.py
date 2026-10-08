@@ -155,6 +155,7 @@ class EngineState:
     tick_to_order: LatencyStats = field(default_factory=LatencyStats)
     poll_latency: LatencyStats = field(default_factory=LatencyStats)
     tick_rate: float = 0.0
+    volume: float = 0.0
     status: str = "starte ..."
     halted_reason: str = ""
 
@@ -193,9 +194,10 @@ class ScalpingEngine:
         min_d = (spec.stops_level + 2) * spec.point
         if self.sl_dist < min_d or self.tp_dist < min_d:
             log.warning("SL/TP kleiner als Broker-Mindestabstand (%.2f) - wird automatisch angehoben", min_d)
-        log.info("Bracket: SL %.2f (%d pts) | TP %.2f (%d pts) | Lot %.2f | Trailing %s",
+        log.info("Bracket: SL %.2f (%d pts) | TP %.2f (%d pts) | Lot %s | Trailing %s",
                  self.sl_dist, round(self.sl_dist / spec.point), self.tp_dist, round(self.tp_dist / spec.point),
-                 self.bridge.norm_volume(self.cfg.lot_size),
+                 self.bridge.norm_volume(self.cfg.lot_size) if not self.cfg.lot_max
+                 else f"max ({self.cfg.margin_usage:.0%} der freien Margin)",
                  f"an (Start {self.cfg.trailing_start:.2f}, Abstand {self.cfg.trailing_distance:.2f})"
                  if self.cfg.trailing_enabled else "aus")
         log.info("Strategie: Breakout %.0fs-Fenster | Puffer %.2f | Min-Spanne %.2f | Cooldown %.0fs | "
@@ -213,6 +215,10 @@ class ScalpingEngine:
             await self.bridge.ensure_protected(p.ticket, "", p.sl, p.tp)
 
         self.state.account = await self.bridge.account()
+        await self._update_volume()
+        if self.cfg.lot_max:
+            log.info("Lot-Größe aus Margin: [bold]%.2f Lot[/bold] (freie Margin %.2f, Hebel 1:%s)",
+                     self.state.volume, self.state.account.margin_free, self.state.account.leverage)
         self.state.status = f"Warm-up ({self.cfg.breakout_window_sec:.0f}s Fenster)"
         self._tasks = [
             asyncio.create_task(self._tick_loop(), name="tick-loop"),
@@ -354,7 +360,8 @@ class ScalpingEngine:
 
     async def _execute(self, side: str, tick: Any, t_recv_ns: int) -> None:
         try:
-            outcome = await self.bridge.open_bracket(side, tick.bid, tick.ask, self.sl_dist, self.tp_dist)
+            outcome = await self.bridge.open_bracket(side, tick.bid, tick.ask, self.sl_dist, self.tp_dist,
+                                                     volume=self.state.volume)
             t_done = time.perf_counter_ns()
             total_ms = (t_done - t_recv_ns) / 1e6
             if not outcome.ok:
@@ -511,10 +518,26 @@ class ScalpingEngine:
             log.warning("[lvl.warning]%s - keine neuen Einstiege bis morgen[/lvl.warning]",
                         self.state.halted_reason)
 
+    async def _update_volume(self) -> None:
+        """Lot-Größe vorab (außerhalb des Hot Path) berechnen. Bei LOT_SIZE=max
+        nur neu rechnen, solange keine Position offen ist (sonst ist die freie
+        Margin durch die offene Position verfälscht)."""
+        if not self.cfg.lot_max:
+            self.state.volume = self.bridge.norm_volume(self.cfg.lot_size)
+            return
+        if self.state.positions and self.state.volume:
+            return
+        tick = self.state.last_tick or await self.bridge.tick()
+        if tick is None:
+            return
+        self.state.volume = await self.bridge.max_volume("BUY", tick.ask, self.cfg.margin_usage,
+                                                         acc=self.state.account)
+
     async def _account_loop(self) -> None:
         while not self._stop.is_set():
             try:
                 self.state.account = await self.bridge.account()
+                await self._update_volume()
                 term = await self.bridge.terminal()
                 if term is not None and not getattr(term, "connected", True):
                     self.state.status = "Terminal getrennt!"

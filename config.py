@@ -91,6 +91,8 @@ class Config:
     # --- Symbol & Order ---------------------------------------------------
     symbol: str
     lot_size: float
+    lot_max: bool               # LOT_SIZE=max -> Lot aus freier Margin berechnen
+    margin_usage: float         # Anteil der freien Margin bei LOT_SIZE=max
     magic_number: int
     deviation_points: int
     order_comment: str
@@ -151,7 +153,9 @@ def load_config() -> Config:
         require_demo=_bool("REQUIRE_DEMO_ACCOUNT", True),
 
         symbol=_str("SYMBOL", "XAUUSD"),
-        lot_size=_float("LOT_SIZE", 0.05),
+        lot_size=0.01 if _str("LOT_SIZE").lower() == "max" else _float("LOT_SIZE", 0.05),
+        lot_max=_str("LOT_SIZE").lower() == "max",
+        margin_usage=_float("MARGIN_USAGE", 0.90),
         magic_number=_int("MAGIC_NUMBER", 20250501),
         deviation_points=_int("DEVIATION_POINTS", 20),
         order_comment=_str("ORDER_COMMENT", "xau-scalper")[:31],
@@ -190,8 +194,10 @@ def load_config() -> Config:
 def _validate(cfg: Config) -> None:
     if cfg.mt5_backend not in {"auto", "native", "mt5linux", "socket", "sim"}:
         raise ConfigError(f"MT5_BACKEND={cfg.mt5_backend!r} - erlaubt: auto, native, mt5linux, socket, sim")
-    if not 0 < cfg.lot_size <= 1.0:
-        raise ConfigError(f"LOT_SIZE={cfg.lot_size} außerhalb des sicheren Bereichs (0 < LOT_SIZE <= 1.0)")
+    if not 0 < cfg.lot_size <= 100.0:
+        raise ConfigError(f"LOT_SIZE={cfg.lot_size} ungültig (0 < LOT_SIZE <= 100 oder 'max')")
+    if not 0.05 <= cfg.margin_usage <= 0.95:
+        raise ConfigError("MARGIN_USAGE muss zwischen 0.05 und 0.95 liegen (1.0 würde sofort abgelehnt)")
     if cfg.max_open_positions < 1:
         raise ConfigError("MAX_OPEN_POSITIONS muss >= 1 sein")
     if cfg.breakout_window_sec <= 0:

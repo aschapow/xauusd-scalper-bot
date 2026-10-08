@@ -98,7 +98,7 @@ class Dashboard:
 
         # --- Latenz -----------------------------------------------------------
         lat = Table.grid(expand=True, padding=(0, 2))
-        for _ in range(4):
+        for _ in range(5):
             lat.add_column(justify="left")
         tto, osl, pol = st.tick_to_order, st.order_latency, st.poll_latency
         lat.add_row(
@@ -107,6 +107,8 @@ class Dashboard:
                            if tto.count else "-", "magenta")),
             Text.assemble(("order_send Ø ", "grey62"), (f"{osl.avg:.1f}ms" if osl.count else "-", "magenta")),
             Text.assemble(("Tick-Poll Ø ", "grey62"), (f"{pol.avg:.2f}ms" if pol.count else "-", "magenta")),
+            Text.assemble(("Lot ", "grey62"), (f"{st.volume:.2f}" + (" (max)" if self.engine.cfg.lot_max else ""),
+                                               "bold white")),
             Text.assemble(("Backend ", "grey62"), (self.bridge.backend, "cyan")),
         )
 
