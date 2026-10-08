@@ -26,6 +26,7 @@ cd ~/Downloads/xauusd-scalper-bot
 bash setup_mac.sh     # einmalig: Python-Pakete, Wine der MT5-App finden, Windows-Python + MetaTrader5 installieren
 bash start.sh         # jedes Mal: startet MT5-Brücke + Bot, Strg+C beendet beides
 bash start.sh --sim   # Test ohne MT5 (Simulator)
+bash start.sh --nacht # Nachtbetrieb: Mac bleibt wach, automatischer Neustart bei Abbruch
 bash start.sh --test  # ein Test-Trade: BUY 0.01 Lot, 3 Minuten halten, dann automatisch schließen
 ```
 

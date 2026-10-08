@@ -6,6 +6,8 @@
 #    bash start.sh --sim    # Nur Bot im Simulator (ohne MT5)
 #    bash start.sh --test   # Einzelner Test-Trade (BUY 0.01 Lot, 3 Minuten, dann schließen)
 #                           # weitere Optionen: --test --side SELL --minutes 1
+#    bash start.sh --nacht  # Nachtbetrieb: Mac bleibt wach, Bot + Brücke starten nach
+#                           # Absturz / Verbindungsabbruch automatisch neu
 #
 #  Strg+C beendet den Bot UND die Brücke.
 # =============================================================================
@@ -29,6 +31,9 @@ if [ "${1:-}" = "--sim" ]; then
 elif [ "${1:-}" = "--test" ]; then
     MODE="test"
     shift
+elif [ "${1:-}" = "--nacht" ] || [ "${1:-}" = "--overnight" ]; then
+    MODE="nacht"
+    shift
 fi
 
 if [ ! -f .mt5_paths ]; then
@@ -45,7 +50,8 @@ PORT="${PORT:-18813}"
 port_open() { nc -z 127.0.0.1 "$PORT" >/dev/null 2>&1; }
 
 BRIDGE_PID=""
-cleanup() {
+STOP=0
+stop_bridge() {
     if [ -n "$BRIDGE_PID" ]; then
         yellow "Beende MT5-Brücke ..."
         pkill -P "$BRIDGE_PID" 2>/dev/null || true
@@ -53,11 +59,14 @@ cleanup() {
         BRIDGE_PID=""
     fi
 }
-trap cleanup EXIT INT TERM
+trap stop_bridge EXIT
+trap 'STOP=1' INT TERM
 
-if port_open; then
-    yellow "Brücke läuft bereits auf Port $PORT - verwende sie."
-else
+start_bridge() {
+    if port_open; then
+        yellow "Brücke läuft bereits auf Port $PORT - verwende sie."
+        return 0
+    fi
     # Windows-Pfad zum Terminal (C:\...) für mt5.initialize(path=...)
     BRIDGE_ARGS=(serve --port "$PORT")
     if [ -n "${TERMINAL_EXE:-}" ] && [ -f "$TERMINAL_EXE" ]; then
@@ -75,22 +84,58 @@ else
         if ! kill -0 "$BRIDGE_PID" 2>/dev/null; then
             red "Die Brücke wurde beendet. Ausgabe:"
             cat logs/bridge.log
-            yellow "Ist MetaTrader 5 geöffnet und im Demo-Konto eingeloggt? 'Algo Trading' eingeschaltet?"
-            exit 1
+            yellow "Ist MetaTrader 5 geöffnet und im Demo-Konto eingeloggt? 'Algo-Handel' eingeschaltet?"
+            BRIDGE_PID=""
+            return 1
         fi
         sleep 1
     done
     if ! port_open; then
         red "Brücke nach 90 s nicht erreichbar. Ausgabe:"
         cat logs/bridge.log
-        exit 1
+        stop_bridge
+        return 1
     fi
     green "Brücke bereit:"
     grep -E "MT5 verbunden|Lausche" logs/bridge.log || true
-fi
+}
 
 if [ "$MODE" = "test" ]; then
+    start_bridge || exit 1
     MT5_BACKEND=socket .venv/bin/python test_trade.py ${@+"$@"}
-else
-    MT5_BACKEND=socket .venv/bin/python main.py
+    exit $?
 fi
+
+# Mac wach halten, solange dieses Skript läuft (Ruhezustand verhindern)
+if command -v caffeinate >/dev/null 2>&1; then
+    caffeinate -ims -w $$ >/dev/null 2>&1 &
+fi
+
+if [ "$MODE" != "nacht" ]; then
+    start_bridge || exit 1
+    MT5_BACKEND=socket .venv/bin/python main.py
+    exit $?
+fi
+
+# --- Nachtbetrieb: automatischer Neustart ---------------------------------------
+green "Nachtbetrieb: Mac bleibt wach, automatischer Neustart aktiv. Beenden mit Strg+C."
+yellow "Wichtig: Netzteil anschließen und den Laptop-Deckel OFFEN lassen."
+RESTARTS=0
+while [ "$STOP" -eq 0 ]; do
+    if ! start_bridge; then
+        [ "$STOP" -eq 1 ] && break
+        yellow "Neuer Versuch in 30 s ..."
+        sleep 30
+        continue
+    fi
+    MT5_BACKEND=socket .venv/bin/python main.py
+    RC=$?
+    if [ "$STOP" -eq 1 ] || [ "$RC" -eq 0 ]; then
+        break
+    fi
+    RESTARTS=$((RESTARTS + 1))
+    red "Bot beendet (Code $RC) - Neustart $RESTARTS in 15 s ... (Strg+C zum Abbrechen)"
+    echo "$(date '+%Y-%m-%d %H:%M:%S') Neustart $RESTARTS nach Code $RC" >> logs/restarts.log
+    stop_bridge
+    sleep 15
+done
