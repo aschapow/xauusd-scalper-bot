@@ -96,6 +96,34 @@ class Dashboard:
                               (st.halted_reason or st.status, "bold red" if st.halted_reason else "bold cyan")),
             )
 
+        # --- Marktanalyse (adaptiver Modus) ------------------------------------
+        ana = None
+        f, sc = st.features, st.scores
+        if self.engine.adaptive:
+            ana = Table.grid(expand=True, padding=(0, 2))
+            for _ in range(5):
+                ana.add_column(justify="left")
+            prof = st.profile
+            ana.add_row(
+                Text.assemble(("Sitzung ", "grey62"), (prof.label, "bold green" if prof.trade else "bold red")),
+                Text.assemble(("Markt ", "grey62"),
+                              (f"{sc.regime} · ER {f.er:.2f}" if f and sc else "-", "cyan")),
+                Text.assemble(("ATR(M1) ", "grey62"), (f"{f.atr:.2f}" if f and f.atr else "-", "white")),
+                Text.assemble(("Spread Ø ", "grey62"),
+                              (f"{f.spread_mean / self.bridge.spec.point:.0f} pts · z {f.spread_z:+.1f}"
+                               if f and self.bridge.spec else "-", "white")),
+                Text.assemble(("Momentum-Z ", "grey62"), (f"{f.mom_z:+.1f}" if f else "-", "white")),
+            )
+            ana.add_row(
+                Text.assemble(("Breakout ", "grey62"),
+                              (f"▲{sc.bo_long:.2f} ▼{sc.bo_short:.2f}" if sc else "-", "magenta")),
+                Text.assemble(("Reversion ", "grey62"),
+                              (f"▲{sc.mr_long:.2f} ▼{sc.mr_short:.2f}" if sc else "-", "magenta")),
+                Text.assemble(("Min-Score ", "grey62"), (f"{prof.min_score:.2f}", "white")),
+                Text.assemble(("Bollinger-Z ", "grey62"), (f"{f.bb_z:+.1f}" if f else "-", "white")),
+                Text.assemble(("Flow ", "grey62"), (f"{f.imb:+.2f}" if f else "-", "white")),
+            )
+
         # --- Latenz -----------------------------------------------------------
         lat = Table.grid(expand=True, padding=(0, 2))
         for _ in range(5):
@@ -136,16 +164,16 @@ class Dashboard:
         title = (f"Geschlossene Trades: {len(closed)} · Win-Rate "
                  f"{(wins / len(closed) * 100 if closed else 0):.0f}% · PF {pf} · Netto {net:+.2f} {cur}")
         tr_tbl = Table(title=title, title_style="bold", expand=True, box=None, header_style="grey62")
-        for col in ("Zeit", "Ticket", "Typ", "Lot", "Einstieg", "Ausstieg", "Grund", "Dauer", "P&L"):
-            tr_tbl.add_column(col, justify="right" if col not in ("Typ", "Grund", "Zeit") else "left")
+        for col in ("Zeit", "Ticket", "Typ", "Modell", "Lot", "Einstieg", "Ausstieg", "Grund", "Dauer", "P&L"):
+            tr_tbl.add_column(col, justify="right" if col not in ("Typ", "Modell", "Grund", "Zeit") else "left")
         for t in closed[-8:][::-1]:
             dur = (t.closed - t.opened).total_seconds()
             tr_tbl.add_row(t.closed.strftime("%H:%M:%S"), str(t.ticket),
-                           Text(t.side, style="bold green" if t.side == "BUY" else "bold red"),
+                           Text(t.side, style="bold green" if t.side == "BUY" else "bold red"), t.model,
                            f"{t.volume:.2f}", f"{t.entry:.{digits}f}", f"{t.exit:.{digits}f}", t.reason,
                            f"{dur:.0f}s", self._money(t.profit))
         if not closed:
-            tr_tbl.add_row("-", "", "", "", "", "", "", "", "")
+            tr_tbl.add_row("-", "", "", "", "", "", "", "", "", "")
 
         skipped = " · ".join(f"{k}: {v}" for k, v in sorted(st.skipped.items())) or "-"
         footer = Text.assemble(("Signale ", "grey62"), (str(st.signals), "white"),
@@ -156,7 +184,8 @@ class Dashboard:
 
         acc_title = f"{getattr(acc, 'login', '?')} @ {getattr(acc, 'server', '?')}" if acc else "Konto"
         mode = {0: "DEMO", 1: "CONTEST", 2: "REAL"}.get(getattr(acc, "trade_mode", -1), "?")
-        return Panel(Group(head, mkt, lat, Text(""), pos_tbl, Text(""), tr_tbl, Text(""), footer),
+        rows = [head, mkt] + ([ana] if ana is not None else []) + [lat]
+        return Panel(Group(*rows, Text(""), pos_tbl, Text(""), tr_tbl, Text(""), footer),
                      title=f"[bold yellow]XAUUSD Scalper[/bold yellow] · {acc_title} · [bold]{mode}[/bold]",
                      border_style="yellow")
 

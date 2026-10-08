@@ -105,6 +105,7 @@ class Config:
     max_open_positions: int
     max_spread_points: float
     daily_loss_limit: float
+    equity_stop: float          # Eigenkapital-Untergrenze (Kontowährung): darunter ist Schluss
     close_on_exit: bool
 
     # --- Trailing Stop ------------------------------------------------------
@@ -114,6 +115,13 @@ class Config:
     trailing_step: float
 
     # --- Strategie ----------------------------------------------------------
+    strategy_mode: str          # adaptive | breakout
+    min_signal_score: float | None
+    max_cost_ratio: float | None
+    spread_spike_z: float
+    time_stop_enabled: bool
+    breakeven_enabled: bool
+    trade_sessions: frozenset | None
     breakout_window_sec: float
     breakout_buffer: float
     min_range: float
@@ -165,8 +173,9 @@ def load_config() -> Config:
         sl_points=_opt_float("SL_POINTS"),
         tp_points=_opt_float("TP_POINTS"),
         max_open_positions=_int("MAX_OPEN_POSITIONS", 1),
-        max_spread_points=_float("MAX_SPREAD_POINTS", 40),
+        max_spread_points=_float("MAX_SPREAD_POINTS", 150),
         daily_loss_limit=_float("DAILY_LOSS_LIMIT", 75.0),
+        equity_stop=_float("EQUITY_STOP", 0.0),
         close_on_exit=_bool("CLOSE_ON_EXIT", False),
 
         trailing_enabled=_bool("TRAILING_ENABLED", True),
@@ -174,6 +183,14 @@ def load_config() -> Config:
         trailing_distance=_float("TRAILING_DISTANCE", 0.40),
         trailing_step=_float("TRAILING_STEP", 0.05),
 
+        strategy_mode=_str("STRATEGY_MODE", "adaptive").lower(),
+        min_signal_score=_opt_float("MIN_SIGNAL_SCORE"),
+        max_cost_ratio=_opt_float("MAX_COST_RATIO"),
+        spread_spike_z=_float("SPREAD_SPIKE_Z", 3.0),
+        time_stop_enabled=_bool("TIME_STOP_ENABLED", True),
+        breakeven_enabled=_bool("BREAKEVEN_ENABLED", True),
+        trade_sessions=(frozenset(x.strip().upper() for x in _str("TRADE_SESSIONS").split(",") if x.strip())
+                        or None),
         breakout_window_sec=_float("BREAKOUT_WINDOW_SEC", 30.0),
         breakout_buffer=_float("BREAKOUT_BUFFER", 0.05),
         min_range=_float("MIN_RANGE", 0.30),
@@ -198,6 +215,13 @@ def _validate(cfg: Config) -> None:
         raise ConfigError(f"LOT_SIZE={cfg.lot_size} ungültig (0 < LOT_SIZE <= 100 oder 'max')")
     if not 0.05 <= cfg.margin_usage <= 0.95:
         raise ConfigError("MARGIN_USAGE muss zwischen 0.05 und 0.95 liegen (1.0 würde sofort abgelehnt)")
+    if cfg.strategy_mode not in {"adaptive", "breakout"}:
+        raise ConfigError("STRATEGY_MODE muss 'adaptive' oder 'breakout' sein")
+    unknown = (cfg.trade_sessions or frozenset()) - {"ASIA", "LONDON", "OVERLAP", "NY"}
+    if unknown:
+        raise ConfigError(f"TRADE_SESSIONS: unbekannt {sorted(unknown)} - erlaubt: ASIA, LONDON, OVERLAP, NY")
+    if cfg.equity_stop < 0:
+        raise ConfigError("EQUITY_STOP muss >= 0 sein")
     if cfg.max_open_positions < 1:
         raise ConfigError("MAX_OPEN_POSITIONS muss >= 1 sein")
     if cfg.breakout_window_sec <= 0:

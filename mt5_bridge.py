@@ -61,6 +61,8 @@ class C:
 
     ORDER_TIME_GTC = 0
 
+    TIMEFRAME_M1 = 1
+
     POSITION_TYPE_BUY = 0
     POSITION_TYPE_SELL = 1
 
@@ -101,7 +103,7 @@ RAW_METHODS = (
     "initialize", "login", "shutdown", "last_error", "version",
     "terminal_info", "account_info",
     "symbols_get", "symbol_info", "symbol_info_tick", "symbol_select",
-    "positions_get", "order_send", "order_calc_margin", "history_deals_get",
+    "positions_get", "order_send", "order_calc_margin", "order_calc_profit", "history_deals_get", "copy_rates_from_pos",
 )
 
 
@@ -141,7 +143,9 @@ def to_plain(obj: Any) -> Any:
         return {str(k): to_plain(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [to_plain(v) for v in obj]
-    if hasattr(obj, "item"):  # numpy-Skalare
+    if hasattr(obj, "tolist"):  # numpy-Arrays (z. B. copy_rates) und -Skalare
+        return to_plain(obj.tolist())
+    if hasattr(obj, "item"):
         return obj.item()
     try:
         return float(obj)
@@ -359,7 +363,7 @@ class SimAPI:
         t = max(self._next_t, now - 2.0) if self._tick is not None else now
         while t <= now and steps < 500:
             if t >= self._regime_until:
-                self._drift = self._rng.choice([0.0, 0.0, 0.012, -0.012, 0.025, -0.025])
+                self._drift = self._rng.choice([0.0, 0.0, 0.0, 0.003, -0.003, 0.006, -0.006])
                 self._regime_until = t + self._rng.uniform(8, 40)
             self._mid += self._drift + self._rng.gauss(0, 0.045)
             self._spread = min(0.35, max(0.12, self._spread + self._rng.gauss(0, 0.01)))
@@ -442,6 +446,27 @@ class SimAPI:
                                trade_contract_size=self.CONTRACT, trade_mode=C.SYMBOL_TRADE_MODE_FULL,
                                spread=int(round(self._spread / self.POINT)), currency_profit="USD",
                                description="Gold vs US Dollar (sim)")
+
+    def copy_rates_from_pos(self, symbol: str, timeframe: int, start: int, count: int) -> list:
+        """Synthetische M1-Kerzen (time, open, high, low, close, tick_volume, spread, real_volume)."""
+        with self._lock:
+            self._advance()
+            now_min = int(time.time()) // 60 * 60
+            rng = random.Random(now_min)
+            bars, close = [], self._mid
+            for i in range(count):
+                t = now_min - i * 60
+                c = close
+                o = c - rng.gauss(0, 0.6)
+                h, lo = max(o, c) + abs(rng.gauss(0, 0.3)), min(o, c) - abs(rng.gauss(0, 0.3))
+                bars.append((t, round(o, 2), round(h, 2), round(lo, 2), round(c, 2), 100, 18, 0))
+                close = o
+            return list(reversed(bars))
+
+    def order_calc_profit(self, action: int, symbol: str, volume: float, price_open: float,
+                          price_close: float) -> float:
+        diff = (price_close - price_open) if action == C.ORDER_TYPE_BUY else (price_open - price_close)
+        return round(diff * volume * self.CONTRACT, 2)
 
     def order_calc_margin(self, action: int, symbol: str, volume: float, price: float) -> float:
         return round(volume * self.CONTRACT * price / 500, 2)
@@ -763,6 +788,24 @@ class MT5Bridge:
     async def tick(self) -> Any:
         return await self.call("symbol_info_tick", self.symbol)
 
+    async def rates_m1(self, count: int = 120) -> list:
+        """Letzte M1-Kerzen als Listen [time, open, high, low, close, tick_volume, spread, real_volume],
+        alt -> neu (letzte = laufende Minute). Leere Liste, wenn nicht verfügbar."""
+        try:
+            rows = await self.call("copy_rates_from_pos", self.symbol, C.TIMEFRAME_M1, 0, count)
+        except Exception as exc:
+            log.warning("M1-Historie nicht verfügbar (%s) - Indikatoren wärmen sich live auf", exc)
+            return []
+        out = []
+        for r in rows or []:
+            if isinstance(r, dict):
+                r = [r.get(k) for k in ("time", "open", "high", "low", "close", "tick_volume", "spread",
+                                        "real_volume")]
+            elif not isinstance(r, list):
+                r = list(vars(r).values()) if hasattr(r, "__dict__") else list(r)
+            out.append(r)
+        return out
+
     async def account(self) -> Any:
         return await self.call("account_info")
 
@@ -820,6 +863,18 @@ class MT5Bridge:
         if not margin_1lot:
             margin_1lot = self.spec.contract_size * price / max(int(getattr(acc, "leverage", 100) or 100), 1)
         return self.norm_volume(float(acc.margin_free) * usage / float(margin_1lot))
+
+    async def value_per_price_unit(self, price: float) -> float:
+        """Gewinn/Verlust in Kontowährung für 1.0 Lot bei 1.00 Preisbewegung
+        (berücksichtigt Umrechnung USD -> EUR). Fallback: Kontraktgröße."""
+        assert self.spec is not None
+        try:
+            v = await self.call("order_calc_profit", C.ORDER_TYPE_BUY, self.symbol, 1.0, price, price + 1.0)
+            if v:
+                return abs(float(v))
+        except Exception as exc:
+            log.debug("order_calc_profit nicht verfügbar: %s", exc)
+        return self.spec.contract_size
 
     def min_stop_distance(self, spread: float) -> float:
         """Mindestabstand Einstieg->SL, damit der Broker die Stops akzeptiert.

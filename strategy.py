@@ -1,16 +1,19 @@
 """
-strategy.py - Asynchrone Tick-Verarbeitung & Micro-Breakout/Momentum-Strategie.
+strategy.py - Asynchrone Tick-Verarbeitung, Signal-Ausführung und Positions-Management.
 
-Logik:
-  * Rollierendes Fenster der letzten N Sekunden (BREAKOUT_WINDOW_SEC).
-  * Hoch = höchster Ask, Tief = niedrigster Bid im Fenster (O(1) amortisiert
-    über monotone Deques - keine Schleife über das Fenster pro Tick).
-  * Ask > Hoch + Puffer  -> BUY  Bracket-Order (SL/TP im selben Request)
-  * Bid < Tief - Puffer  -> SELL Bracket-Order
-  * Filter: Warm-up (Fenster gefüllt), Mindest-Spanne, Max-Spread, Cooldown,
-    max. offene Positionen, Tagesverlust-Limit.
-  * Optionaler Trailing Stop, der bei jedem Tick lokal berechnet und nur bei
-    echter Verbesserung (TRAILING_STEP) an MT5 gesendet wird.
+STRATEGY_MODE=adaptive (Standard)
+  * Sitzungsprofile Tag/Nacht (regime.py) steuern Modellgewichte und Risiko.
+  * Ensemble aus Breakout/Momentum und Mean-Reversion (signals.py) auf Basis
+    von ATR, Bollinger-Z, Efficiency Ratio, Momentum-Z, Tick-Ungleichgewicht,
+    EMAs und Spread-Statistik (indicators.py).
+  * SL/TP aus Volatilität (ATR), Spread-Filter relativ zum Kursziel.
+  * Positions-Management: Einstand (Break-even), ATR-Trailing und Ausstieg bei
+    Stagnation (Minuten-Trades, aber nur wenn die Situation es hergibt).
+
+STRATEGY_MODE=breakout
+  * Ursprünglicher Micro-Breakout mit festen SL/TP-Abständen aus der .env.
+
+Jede Order ist eine Bracket-Order (SL + TP im selben Request).
 """
 
 from __future__ import annotations
@@ -20,10 +23,14 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from types import SimpleNamespace
 from typing import Any
 
+from indicators import FeatureEngine
 from logger import fmt_ms, fmt_money, get_logger
 from mt5_bridge import C, BridgeError, MT5Bridge
+from regime import PROFILES, Profile, current_profile
+from signals import AdaptiveModel, Plan
 
 log = get_logger("strategy")
 tlog = get_logger("trade")
@@ -116,6 +123,7 @@ class ClosedTrade:
     opened: datetime
     closed: datetime
     reason: str
+    model: str = ""
 
 
 @dataclass
@@ -156,8 +164,12 @@ class EngineState:
     poll_latency: LatencyStats = field(default_factory=LatencyStats)
     tick_rate: float = 0.0
     volume: float = 0.0
+    value_per_unit: float = 100.0   # Kontowährung pro 1.0 Lot und 1.00 Preisbewegung
     status: str = "starte ..."
     halted_reason: str = ""
+    profile: Profile = field(default_factory=lambda: PROFILES["ASIA"])
+    features: Any = None
+    scores: Any = None
 
     def skip(self, reason: str) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1
@@ -173,6 +185,12 @@ class ScalpingEngine:
         self.state = EngineState()
         self.detector = BreakoutDetector(cfg.breakout_window_sec, cfg.breakout_buffer,
                                          cfg.min_range, cfg.min_ticks_in_window)
+        self.adaptive = cfg.strategy_mode == "adaptive"
+        self.features: FeatureEngine | None = None
+        self.model: AdaptiveModel | None = None
+        self._profile_checked = 0.0
+        self._block_logged: dict[str, float] = {}
+        self._closing: set[int] = set()
         self.sl_dist = 0.0
         self.tp_dist = 0.0
         self._stop = asyncio.Event()
@@ -191,24 +209,41 @@ class ScalpingEngine:
         spec = self.bridge.spec
         assert spec is not None, "prepare_symbol() muss vorher laufen"
         self.sl_dist, self.tp_dist = self.cfg.resolve_distances(spec.point)
-        min_d = (spec.stops_level + 2) * spec.point
-        if self.sl_dist < min_d or self.tp_dist < min_d:
-            log.warning("SL/TP kleiner als Broker-Mindestabstand (%.2f) - wird automatisch angehoben", min_d)
-        log.info("Bracket: SL %.2f (%d pts) | TP %.2f (%d pts) | Lot %s | Trailing %s",
-                 self.sl_dist, round(self.sl_dist / spec.point), self.tp_dist, round(self.tp_dist / spec.point),
-                 self.bridge.norm_volume(self.cfg.lot_size) if not self.cfg.lot_max
-                 else f"max ({self.cfg.margin_usage:.0%} der freien Margin)",
-                 f"an (Start {self.cfg.trailing_start:.2f}, Abstand {self.cfg.trailing_distance:.2f})"
-                 if self.cfg.trailing_enabled else "aus")
-        log.info("Strategie: Breakout %.0fs-Fenster | Puffer %.2f | Min-Spanne %.2f | Cooldown %.0fs | "
-                 "Max-Spread %.0f pts", self.cfg.breakout_window_sec, self.cfg.breakout_buffer,
-                 self.cfg.min_range, self.cfg.cooldown_sec, self.cfg.max_spread_points)
+        lot_txt = (f"{self.bridge.norm_volume(self.cfg.lot_size):.2f}" if not self.cfg.lot_max
+                   else f"max ({self.cfg.margin_usage:.0%} der freien Margin)")
+        if self.adaptive:
+            self.features = FeatureEngine(self.cfg.breakout_window_sec, spec.point)
+            self.model = AdaptiveModel(self.cfg, spec.point)
+            rates = await self.bridge.rates_m1(150)
+            n = self.features.seed(rates)
+            self._refresh_profile(force=True)
+            prof = self.state.profile
+            log.info("Strategie: [bold]ADAPTIV[/bold] (Breakout/Momentum + Mean-Reversion) | Lot %s", lot_txt)
+            log.info("M1-Historie: %d Kerzen geladen | ATR(14) %s | Sitzung: [bold]%s[/bold]",
+                     n, f"{self.features.bars.atr:.2f}" if self.features.bars.atr else "-", prof.label)
+            log.info("Risiko adaptiv: SL %.1f×ATR, TP %.1f×ATR, Einstand ab %.1fR, Trailing ab %.1fR, "
+                     "Zeit-Stopp %s | Max-Spread hart %.0f pts",
+                     prof.sl_atr, prof.tp_atr, prof.be_r, prof.trail_start_r,
+                     f"{prof.time_stop_min:.0f} min" if self.cfg.time_stop_enabled else "aus",
+                     self.cfg.max_spread_points)
+        else:
+            min_d = (spec.stops_level + 2) * spec.point
+            if self.sl_dist < min_d or self.tp_dist < min_d:
+                log.warning("SL/TP kleiner als Broker-Mindestabstand (%.2f) - wird automatisch angehoben", min_d)
+            log.info("Bracket: SL %.2f (%d pts) | TP %.2f (%d pts) | Lot %s | Trailing %s",
+                     self.sl_dist, round(self.sl_dist / spec.point), self.tp_dist,
+                     round(self.tp_dist / spec.point), lot_txt,
+                     f"an (Start {self.cfg.trailing_start:.2f}, Abstand {self.cfg.trailing_distance:.2f})"
+                     if self.cfg.trailing_enabled else "aus")
+            log.info("Strategie: Breakout %.0fs-Fenster | Puffer %.2f | Min-Spanne %.2f | Cooldown %.0fs | "
+                     "Max-Spread %.0f pts", self.cfg.breakout_window_sec, self.cfg.breakout_buffer,
+                     self.cfg.min_range, self.cfg.cooldown_sec, self.cfg.max_spread_points)
 
         # Bereits offene Bot-Positionen übernehmen (z. B. nach Neustart)
         existing = await self.bridge.positions(magic_only=True)
         for p in existing:
             self._known_positions[p.ticket] = p
-            self._open_meta[p.ticket] = {"opened": datetime.fromtimestamp(p.time_msc / 1000)}
+            self._open_meta[p.ticket] = self._adopt_meta(p)
             log.warning("Übernehme offene Position #%d (%s %.2f @ %.2f, SL %.2f, TP %.2f)",
                         p.ticket, "BUY" if p.type == C.POSITION_TYPE_BUY else "SELL",
                         p.volume, p.price_open, p.sl, p.tp)
@@ -219,7 +254,8 @@ class ScalpingEngine:
         if self.cfg.lot_max:
             log.info("Lot-Größe aus Margin: [bold]%.2f Lot[/bold] (freie Margin %.2f, Hebel 1:%s)",
                      self.state.volume, self.state.account.margin_free, self.state.account.leverage)
-        self.state.status = f"Warm-up ({self.cfg.breakout_window_sec:.0f}s Fenster)"
+        self.state.status = "Warm-up (ca. 60 s)" if self.adaptive else \
+            f"Warm-up ({self.cfg.breakout_window_sec:.0f}s Fenster)"
         self._tasks = [
             asyncio.create_task(self._tick_loop(), name="tick-loop"),
             asyncio.create_task(self._position_loop(), name="position-loop"),
@@ -315,32 +351,91 @@ class ScalpingEngine:
 
     def _on_tick(self, tick: Any, t_recv_ns: int) -> None:
         """Hot Path - synchron, ohne await. Orders werden als Task abgesetzt."""
+        if self.adaptive:
+            self._on_tick_adaptive(tick, t_recv_ns)
+            return
         signal = self.detector.update(tick.time_msc, tick.bid, tick.ask)
-
-        if self.cfg.trailing_enabled and self._known_positions:
-            self._trail(tick)
-
+        if self._known_positions:
+            self._manage_positions(tick)
         if not self.detector.warm(tick.time_msc):
             return
         if self.state.status.startswith("Warm-up") or self.state.status == "keine Ticks":
             self.state.status = "aktiv - warte auf Ausbruch"
         if signal is None:
             return
-
         self.state.signals += 1
         reason = self._entry_blocker(tick)
         if reason:
             self.state.skip(reason)
             log.debug("Signal %s verworfen: %s", signal, reason)
             return
-
         self._order_in_flight = True
         t_signal = time.perf_counter_ns()
-        hi, lo = self.detector.high, self.detector.low
         log.info("[%s]⚡ %s-Ausbruch[/%s] Bid %.2f / Ask %.2f | Fenster H %.2f L %.2f | Signal nach %s",
-                 signal.lower(), signal, signal.lower(), tick.bid, tick.ask, hi, lo,
-                 fmt_ms((t_signal - t_recv_ns) / 1e6))
-        self._spawn(self._execute(signal, tick, t_recv_ns))
+                 signal.lower(), signal, signal.lower(), tick.bid, tick.ask, self.detector.high,
+                 self.detector.low, fmt_ms((t_signal - t_recv_ns) / 1e6))
+        plan = Plan(signal, "Breakout", 1.0, self.sl_dist, self.tp_dist)
+        self._spawn(self._execute(plan, tick, t_recv_ns))
+
+    def _refresh_profile(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._profile_checked < 1.0:
+            return
+        self._profile_checked = now
+        prof = current_profile(allowed=self.cfg.trade_sessions)
+        if prof.key != self.state.profile.key or force:
+            if not force:
+                log.info("Sitzungswechsel → [bold]%s[/bold]%s", prof.label,
+                         "" if prof.trade else " - keine neuen Einstiege")
+            self.state.profile = prof
+
+    def _on_tick_adaptive(self, tick: Any, t_recv_ns: int) -> None:
+        assert self.features is not None and self.model is not None
+        f = self.features.update(tick.time_msc, tick.bid, tick.ask)
+        self.state.features = f
+        self._refresh_profile()
+        if self._known_positions:
+            self._manage_positions(tick)
+
+        prof = self.state.profile
+        plan = self.model.evaluate(f, prof)
+        self.state.scores = self.model.last
+        if not f.ready:
+            return
+        if self.state.status.startswith("Warm-up") or self.state.status == "keine Ticks":
+            self.state.status = "aktiv - analysiere Markt"
+        if plan is None:
+            return
+        if plan.blocked:
+            self._note_block(plan.blocked, plan)
+            return
+        if not prof.trade:
+            self._note_block(prof.label, plan)
+            return
+        reason = self._entry_blocker(tick)
+        if reason:
+            self._note_block(reason, plan)
+            return
+
+        self.state.signals += 1
+        self._order_in_flight = True
+        t_signal = time.perf_counter_ns()
+        d = plan.details
+        log.info("[%s]⚡ %s %s[/%s] Score %.2f | %s | ATR %.2f ER %.2f MomZ %+.1f Flow %+.2f BBz %+.1f | "
+                 "SL %.2f TP %.2f | Spread %.0f%% vom Ziel | Signal nach %s",
+                 plan.side.lower(), plan.side, plan.model, plan.side.lower(), plan.score, prof.label,
+                 d.get("atr", 0), d.get("er", 0), d.get("mom_z", 0), d.get("imb", 0), d.get("bb_z", 0),
+                 plan.sl_dist, plan.tp_dist, 100 * d.get("cost", 0), fmt_ms((t_signal - t_recv_ns) / 1e6))
+        self._spawn(self._execute(plan, tick, t_recv_ns))
+
+    def _note_block(self, reason: str, plan: Plan) -> None:
+        """Verworfene Signale zählen/loggen - gedrosselt auf 1x pro 5 s je Grund."""
+        now = time.monotonic()
+        if now - self._block_logged.get(reason, 0.0) < 5.0:
+            return
+        self._block_logged[reason] = now
+        self.state.skip(reason)
+        log.debug("Signal %s %s (Score %.2f) verworfen: %s", plan.side, plan.model, plan.score, reason)
 
     def _entry_blocker(self, tick: Any) -> str | None:
         spec = self.bridge.spec
@@ -355,18 +450,25 @@ class ScalpingEngine:
             return "Cooldown"
         spread_pts = (tick.ask - tick.bid) / spec.point
         if spread_pts > self.cfg.max_spread_points:
-            return "Spread zu hoch"
+            return "Spread über hartem Limit"
         return None
 
-    async def _execute(self, side: str, tick: Any, t_recv_ns: int) -> None:
+    async def _execute(self, plan: Plan, tick: Any, t_recv_ns: int) -> None:
+        side = plan.side
         try:
-            outcome = await self.bridge.open_bracket(side, tick.bid, tick.ask, self.sl_dist, self.tp_dist,
-                                                     volume=self.state.volume)
+            volume = self._capital_capped_volume(plan.sl_dist + (tick.ask - tick.bid))
+            if volume <= 0:
+                self._halt_capital("Restkapital reicht nicht mehr für die kleinste Lot-Größe")
+                return
+            outcome = await self.bridge.open_bracket(side, tick.bid, tick.ask, plan.sl_dist, plan.tp_dist,
+                                                     volume=volume)
             t_done = time.perf_counter_ns()
             total_ms = (t_done - t_recv_ns) / 1e6
             if not outcome.ok:
                 tlog.error("[%s]%s[/%s] abgelehnt: %s (%s) | Tick → Antwort %s",
                            side.lower(), side, side.lower(), outcome.retcode, outcome.comment, fmt_ms(total_ms))
+                if outcome.retcode == 10027:
+                    tlog.error("→ 'Algo-Handel' in MT5 ist AUS - Button in der Toolbar anklicken (grün)")
                 self.state.skip(f"Reject {outcome.retcode}")
                 self._cooldown_until = time.monotonic() + max(2.0, self.cfg.cooldown_sec / 2)
                 return
@@ -380,9 +482,12 @@ class ScalpingEngine:
                       digits, outcome.sl, digits, outcome.tp, outcome.ticket, fmt_ms(total_ms),
                       fmt_ms(outcome.send_ms), f", {outcome.attempts} Versuche" if outcome.attempts > 1 else "")
 
-            self._open_meta[outcome.ticket] = {"opened": datetime.now(), "side": side}
+            self._open_meta[outcome.ticket] = self._entry_meta(plan, outcome)
             self._cooldown_until = time.monotonic() + self.cfg.cooldown_sec
-            self.detector.reset()
+            if self.adaptive and self.features is not None:
+                self.features.reset_window()
+            else:
+                self.detector.reset()
             self.state.status = "Position offen"
 
             if not await self.bridge.ensure_protected(outcome.ticket, side, outcome.sl, outcome.tp):
@@ -394,42 +499,151 @@ class ScalpingEngine:
         finally:
             self._order_in_flight = False
 
-    # --- Trailing Stop -------------------------------------------------------
-    def _trail(self, tick: Any) -> None:
-        cfg = self.cfg
+    # --- Kapitalschutz ("bei 0 ist Schluss") -----------------------------------------
+    def _capital_capped_volume(self, loss_dist: float) -> float:
+        """Begrenzt die Lot-Größe so, dass ein Stop-Loss-Treffer (inkl. Spread)
+        das Eigenkapital höchstens bis auf EQUITY_STOP senken kann - nie darunter."""
+        spec = self.bridge.spec
+        acc = self.state.account
+        assert spec is not None
+        volume = self.state.volume
+        if acc is None or loss_dist <= 0:
+            return volume
+        budget = (float(acc.equity) - self.cfg.equity_stop) * 0.95
+        if budget <= 0:
+            return 0.0
+        max_vol = budget / (loss_dist * max(self.state.value_per_unit, 1e-9))
+        if max_vol < spec.volume_min:
+            return 0.0
+        if max_vol < volume:
+            capped = self.bridge.norm_volume(max_vol)
+            tlog.warning("Kapitalschutz: Lot %.2f → %.2f (max. Verlust darf Konto nicht unter %.2f bringen)",
+                         volume, capped, self.cfg.equity_stop)
+            return capped
+        return volume
+
+    def _halt_capital(self, why: str) -> None:
+        if self.state.halted_reason.startswith("Kapital"):
+            return
+        self.state.halted_reason = f"Kapitalgrenze: {why}"
+        self.state.status = "GESTOPPT"
+        log.critical("[lvl.critical] SCHLUSS - %s. Keine neuen Trades mehr. [/lvl.critical]", why)
+
+    async def _check_equity(self) -> None:
+        acc = self.state.account
+        if acc is None:
+            return
+        if float(acc.equity) <= self.cfg.equity_stop or float(acc.balance) <= self.cfg.equity_stop:
+            self._halt_capital(f"Eigenkapital {float(acc.equity):.2f} {acc.currency} "
+                               f"<= Grenze {self.cfg.equity_stop:.2f}")
+            for p in await self.bridge.positions(magic_only=True):
+                if p.ticket not in self._closing:
+                    self._closing.add(p.ticket)
+                    tlog.warning("Kapitalschutz: schließe #%d sofort", p.ticket)
+                    await self._close_for(p.ticket, p, "Kapitalschutz")
+
+    # --- Positions-Management ---------------------------------------------------
+    def _entry_meta(self, plan: Plan, outcome: Any) -> dict:
+        r = abs(outcome.price - outcome.sl) or plan.sl_dist
+        meta = {"opened": datetime.now(), "opened_mono": time.monotonic(), "side": plan.side,
+                "model": plan.model, "R": r, "time_stop": None, "be_at": None,
+                "trail_start": None, "trail_dist": 0.0, "step": 0.0}
+        if self.adaptive:
+            prof = self.state.profile
+            atr = self.state.features.atr if self.state.features else r
+            meta.update(
+                be_at=prof.be_r * r if self.cfg.breakeven_enabled else None,
+                trail_start=prof.trail_start_r * r if self.cfg.trailing_enabled else None,
+                trail_dist=prof.trail_atr * atr,
+                step=max(0.05 * atr, 2 * (self.bridge.spec.point if self.bridge.spec else 0.01)),
+                time_stop=prof.time_stop_min * 60 if self.cfg.time_stop_enabled else None,
+            )
+        elif self.cfg.trailing_enabled:
+            meta.update(trail_start=self.cfg.trailing_start, trail_dist=self.cfg.trailing_distance,
+                        step=self.cfg.trailing_step)
+        return meta
+
+    def _adopt_meta(self, p: Any) -> dict:
+        """Metadaten für beim Start bereits offene Positionen (ohne Zeit-Stopp)."""
+        r = abs(p.price_open - p.sl) if p.sl else (self.sl_dist or 1.0)
+        plan = Plan("BUY" if p.type == C.POSITION_TYPE_BUY else "SELL", "übernommen", 0.0, r, 0.0)
+        meta = self._entry_meta(plan, SimpleNamespace(price=p.price_open, sl=p.sl))
+        meta.update(opened=datetime.now(), time_stop=None)
+        return meta
+
+    def _manage_positions(self, tick: Any) -> None:
+        """Pro Tick: Einstand, Trailing und Zeit-Stopp - nur lokal rechnen, an MT5
+        wird nur bei echter Verbesserung gesendet."""
         spec = self.bridge.spec
         assert spec is not None
         min_gap = (spec.stops_level + 1) * spec.point
+        now = time.monotonic()
         for ticket, p in self._known_positions.items():
-            if ticket in self._modify_in_flight:
+            if ticket in self._modify_in_flight or ticket in self._closing:
                 continue
-            current_sl = max(p.sl, self._last_trail_sent.get(ticket, 0.0)) if p.type == C.POSITION_TYPE_BUY \
+            meta = self._open_meta.get(ticket)
+            if meta is None:
+                meta = self._open_meta[ticket] = self._adopt_meta(p)
+            is_buy = p.type == C.POSITION_TYPE_BUY
+            price = tick.bid if is_buy else tick.ask
+            profit = (price - p.price_open) if is_buy else (p.price_open - price)
+            r = meta["R"] or 1.0
+
+            # Zeit-Stopp: Trade kommt nicht vom Fleck -> Kapital für bessere Chance freigeben
+            ts = meta.get("time_stop")
+            if ts and now - meta.get("opened_mono", now) >= ts and profit < 0.25 * r:
+                self._closing.add(ticket)
+                tlog.info("⏱ Zeit-Stopp #%d nach %.0f min (Gewinn %+.2f = %+.2fR) - Trade stagniert",
+                          ticket, ts / 60, profit, profit / r)
+                self._spawn(self._close_for(ticket, p, "Zeit-Stopp"))
+                continue
+
+            target = None
+            reason = ""
+            if meta.get("be_at") is not None and profit >= meta["be_at"]:
+                lock = 0.05 * r
+                target = p.price_open + lock if is_buy else p.price_open - lock
+                reason = "Einstand"
+            if meta.get("trail_start") is not None and profit >= meta["trail_start"]:
+                trail = price - meta["trail_dist"] if is_buy else price + meta["trail_dist"]
+                if target is None or (is_buy and trail > target) or (not is_buy and trail < target):
+                    target, reason = trail, "Trailing"
+            if target is None:
+                continue
+            new_sl = round(target, spec.digits)
+            current_sl = max(p.sl, self._last_trail_sent.get(ticket, 0.0)) if is_buy \
                 else min(p.sl or float("inf"), self._last_trail_sent.get(ticket, float("inf")))
-            if p.type == C.POSITION_TYPE_BUY:
-                if tick.bid - p.price_open < cfg.trailing_start:
-                    continue
-                new_sl = round(tick.bid - cfg.trailing_distance, spec.digits)
-                if tick.bid - new_sl < min_gap or new_sl < current_sl + cfg.trailing_step:
+            step = meta.get("step") or spec.point
+            if is_buy:
+                if tick.bid - new_sl < min_gap or new_sl < current_sl + step:
                     continue
             else:
-                if p.price_open - tick.ask < cfg.trailing_start:
-                    continue
-                new_sl = round(tick.ask + cfg.trailing_distance, spec.digits)
-                if new_sl - tick.ask < min_gap or new_sl > current_sl - cfg.trailing_step:
+                if new_sl - tick.ask < min_gap or new_sl > current_sl - step:
                     continue
             self._modify_in_flight.add(ticket)
             self._last_trail_sent[ticket] = new_sl
-            self._spawn(self._send_trail(ticket, p, new_sl))
+            self._spawn(self._send_trail(ticket, p, new_sl, reason))
 
-    async def _send_trail(self, ticket: int, p: Any, new_sl: float) -> None:
+    async def _close_for(self, ticket: int, p: Any, reason: str) -> None:
+        try:
+            meta = self._open_meta.get(ticket)
+            if meta is not None:
+                meta["exit_reason"] = reason
+            if not await self.bridge.close_position(p):
+                self._closing.discard(ticket)
+        except BridgeError as exc:
+            tlog.error("Schließen #%d fehlgeschlagen: %s", ticket, exc)
+            self._closing.discard(ticket)
+
+    async def _send_trail(self, ticket: int, p: Any, new_sl: float, reason: str = "Trailing") -> None:
         try:
             t0 = time.perf_counter_ns()
             retcode = await self.bridge.modify_sltp(ticket, new_sl, p.tp)
             if retcode == C.TRADE_RETCODE_DONE:
                 p.sl = new_sl
                 locked = (new_sl - p.price_open) if p.type == C.POSITION_TYPE_BUY else (p.price_open - new_sl)
-                tlog.info("↻ Trailing #%d: SL → %.2f (gesichert %+.2f USD/oz) in %s",
-                          ticket, new_sl, locked, fmt_ms((time.perf_counter_ns() - t0) / 1e6))
+                tlog.info("↻ %s #%d: SL → %.2f (gesichert %+.2f USD/oz) in %s",
+                          reason, ticket, new_sl, locked, fmt_ms((time.perf_counter_ns() - t0) / 1e6))
             elif retcode == C.TRADE_RETCODE_POSITION_CLOSED:
                 # Position wurde serverseitig (SL/TP) geschlossen - nicht weiter trailen
                 self._known_positions.pop(ticket, None)
@@ -466,11 +680,10 @@ class ScalpingEngine:
 
         for ticket in [t for t in self._known_positions if t not in mine]:
             gone = self._known_positions.pop(ticket)
-            self._last_trail_sent.pop(ticket, None)
             self._spawn(self._record_closed(gone))
 
         if not mine and self.state.status == "Position offen":
-            self.state.status = "aktiv - warte auf Ausbruch"
+            self.state.status = "aktiv - analysiere Markt" if self.adaptive else "aktiv - warte auf Ausbruch"
 
     async def _record_closed(self, p: Any) -> None:
         if p.ticket in self._recorded:
@@ -487,17 +700,21 @@ class ScalpingEngine:
             result = {"profit": p.profit, "exit_price": p.price_current, "comment": "?",
                       "exit_time_msc": int(time.time() * 1000)}
         meta = self._open_meta.pop(p.ticket, {})
+        self._closing.discard(p.ticket)
         comment = str(result.get("comment") or "").lower()
-        reason = "TP" if "tp" in comment else "SL" if "sl" in comment else "Close"
+        reason = meta.get("exit_reason") or ("TP" if "tp" in comment else "SL" if "sl" in comment else "Close")
+        if reason == "SL" and self._last_trail_sent.get(p.ticket) is not None:
+            reason = "Trail-SL"
         trade = ClosedTrade(p.ticket, side, p.volume, p.price_open, result["exit_price"], result["profit"],
-                            meta.get("opened", datetime.now()), datetime.now(), reason)
+                            meta.get("opened", datetime.now()), datetime.now(), reason, meta.get("model", ""))
         self.state.closed.append(trade)
         self._roll_day()
         self.state.realized_today += trade.profit
         currency = getattr(self.state.account, "currency", "")
-        tlog.info("■ Geschlossen #%d %s %.2f @ %.2f → %.2f [%s] | P&L %s | Heute %s",
-                  p.ticket, side, p.volume, p.price_open, trade.exit, reason,
+        tlog.info("■ Geschlossen #%d %s %s %.2f @ %.2f → %.2f [%s] | P&L %s | Heute %s",
+                  p.ticket, side, trade.model, p.volume, p.price_open, trade.exit, reason,
                   fmt_money(trade.profit, currency), fmt_money(self.state.realized_today, currency))
+        self._last_trail_sent.pop(p.ticket, None)
         self._cooldown_until = max(self._cooldown_until, time.monotonic() + self.cfg.cooldown_sec)
         self._check_daily_limit()
 
@@ -522,13 +739,14 @@ class ScalpingEngine:
         """Lot-Größe vorab (außerhalb des Hot Path) berechnen. Bei LOT_SIZE=max
         nur neu rechnen, solange keine Position offen ist (sonst ist die freie
         Margin durch die offene Position verfälscht)."""
-        if not self.cfg.lot_max:
-            self.state.volume = self.bridge.norm_volume(self.cfg.lot_size)
-            return
         if self.state.positions and self.state.volume:
             return
         tick = self.state.last_tick or await self.bridge.tick()
         if tick is None:
+            return
+        self.state.value_per_unit = await self.bridge.value_per_price_unit(tick.ask)
+        if not self.cfg.lot_max:
+            self.state.volume = self.bridge.norm_volume(self.cfg.lot_size)
             return
         self.state.volume = await self.bridge.max_volume("BUY", tick.ask, self.cfg.margin_usage,
                                                          acc=self.state.account)
@@ -537,6 +755,7 @@ class ScalpingEngine:
         while not self._stop.is_set():
             try:
                 self.state.account = await self.bridge.account()
+                await self._check_equity()
                 await self._update_volume()
                 term = await self.bridge.terminal()
                 if term is not None and not getattr(term, "connected", True):

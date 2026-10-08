@@ -83,7 +83,29 @@ Dann in einem zweiten Terminal (natives macOS-Python): `python main.py`
 * XAUUSD wird vom Bot automatisch im Market Watch aktiviert; abweichende Broker-Namen
   (`XAUUSD.m`, `XAUUSDm`, `GOLD`) werden erkannt.
 
-## Strategie
+## Strategie (STRATEGY_MODE=adaptive, Standard)
+
+| Sitzung (automatisch, Sommer-/Winterzeit-fest) | Verhalten |
+|---|---|
+| Nacht (Asien) | Mean-Reversion bevorzugt, Ausbrüche nur mit starker Bestätigung, Spread darf bis 35 % des Ziels kosten |
+| Tag (London) | Breakout/Momentum, schnelle Minuten-Trades |
+| Tag (London + New York) | Breakout am stärksten gewichtet, engster Zeit-Stopp |
+| Abend (New York) | Mischung beider Modelle |
+| Rollover (17:00 NY) / Wochenende | keine neuen Einstiege |
+
+* **Indikatoren** (`indicators.py`, O(1) pro Tick): ATR(14) auf M1, Bollinger-Z(20), Kaufman
+  Efficiency Ratio (Trend vs. Seitwärts), Momentum-Z-Score, Tick-Richtungs-Ungleichgewicht,
+  EMA 15 s / 90 s, Spread-Mittel und -Z-Score. Beim Start werden 150 M1-Kerzen aus MT5 geladen.
+* **Modelle** (`signals.py`): Breakout/Momentum und Mean-Reversion liefern Scores 0..1, das
+  Sitzungsprofil (`regime.py`) gewichtet sie; gehandelt wird nur das stärkste Signal über der
+  Mindest-Signalstärke.
+* **Spread**: entscheidend ist Spread ÷ Kursziel (hoher Nacht-Spread ist ok, wenn die Volatilität
+  passt); kurzfristige Spread-Spitzen werden übersprungen; `MAX_SPREAD_POINTS` ist nur die harte Obergrenze.
+* **Risiko**: SL/TP aus ATR, Einstand ab x·R, ATR-Trailing, Zeit-Stopp für stagnierende Trades.
+* **Kapitalschutz** (`EQUITY_STOP`, Standard 0): Lot wird so begrenzt, dass ein SL das Konto nie
+  unter die Grenze bringt; wird sie erreicht, schließt der Bot alles und handelt nicht mehr.
+
+## Strategie (STRATEGY_MODE=breakout)
 
 * Rollierendes Hoch (max. Ask) / Tief (min. Bid) der letzten `BREAKOUT_WINDOW_SEC` Sekunden.
 * `Ask > Hoch + BREAKOUT_BUFFER` → **BUY**, `Bid < Tief − BREAKOUT_BUFFER` → **SELL**.
