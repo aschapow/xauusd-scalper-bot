@@ -250,8 +250,8 @@ def _print_summary(engine: ScalpingEngine) -> None:
 
 
 def main() -> None:
-    if sys.version_info < (3, 10):
-        print("Python >= 3.10 erforderlich")
+    if sys.version_info < (3, 9):
+        print("Python >= 3.9 erforderlich")
         sys.exit(2)
     try:
         code = asyncio.run(run())

@@ -19,7 +19,19 @@ Trailing Stop, farbiges Logging mit Millisekunden-Zeitstempeln und Live-Dashboar
 | `logger.py` | rich-Logger mit ms-Timestamps + Datei-Log |
 | `main.py` | Einstieg, Live-Dashboard, sauberer Shutdown (Strg+C / SIGTERM) |
 
-## Schnellstart
+## Schnellstart auf dem Mac (automatisch)
+
+```bash
+cd ~/Downloads/xauusd-scalper-bot
+bash setup_mac.sh     # einmalig: Python-Pakete, Wine der MT5-App finden, Windows-Python + MetaTrader5 installieren
+bash start.sh         # jedes Mal: startet MT5-Brücke + Bot, Strg+C beendet beides
+bash start.sh --sim   # Test ohne MT5 (Simulator)
+```
+
+Vorher MetaTrader 5 öffnen, im Demo-Konto einloggen und **Algo Trading** einschalten.
+Zugangsdaten stehen in `.env` (`MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER`).
+
+## Schnellstart (manuell)
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate

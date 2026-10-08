@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  start.sh - Startet MT5-Brücke + Bot mit einem Befehl (macOS)
+#
+#    bash start.sh          # Brücke im Hintergrund, Bot mit Live-Dashboard
+#    bash start.sh --sim    # Nur Bot im Simulator (ohne MT5)
+#
+#  Strg+C beendet den Bot UND die Brücke.
+# =============================================================================
+set -uo pipefail
+
+cd "$(dirname "$0")"
+mkdir -p logs
+
+green() { printf "\033[1;32m%s\033[0m\n" "$*"; }
+yellow() { printf "\033[1;33m%s\033[0m\n" "$*"; }
+red() { printf "\033[1;31m%s\033[0m\n" "$*"; }
+
+if [ ! -x .venv/bin/python ]; then
+    red "Noch nicht eingerichtet - bitte zuerst ausführen:  bash setup_mac.sh"
+    exit 1
+fi
+
+if [ "${1:-}" = "--sim" ]; then
+    MT5_BACKEND=sim exec .venv/bin/python main.py
+fi
+
+if [ ! -f .mt5_paths ]; then
+    red "MT5-Pfade fehlen - bitte zuerst ausführen:  bash setup_mac.sh"
+    exit 1
+fi
+# shellcheck disable=SC1091
+source .mt5_paths
+export WINEPREFIX WINEDEBUG=-all PYTHONIOENCODING=utf-8 PYTHONUNBUFFERED=1
+
+PORT="$(grep -E '^BRIDGE_PORT=' .env 2>/dev/null | cut -d= -f2 | tr -d '[:space:]')"
+PORT="${PORT:-18813}"
+
+port_open() { nc -z 127.0.0.1 "$PORT" >/dev/null 2>&1; }
+
+BRIDGE_PID=""
+cleanup() {
+    if [ -n "$BRIDGE_PID" ]; then
+        yellow "Beende MT5-Brücke ..."
+        pkill -P "$BRIDGE_PID" 2>/dev/null || true
+        kill "$BRIDGE_PID" 2>/dev/null || true
+        BRIDGE_PID=""
+    fi
+}
+trap cleanup EXIT INT TERM
+
+if port_open; then
+    yellow "Brücke läuft bereits auf Port $PORT - verwende sie."
+else
+    # Windows-Pfad zum Terminal (C:\...) für mt5.initialize(path=...)
+    BRIDGE_ARGS=(serve --port "$PORT")
+    if [ -n "${TERMINAL_EXE:-}" ] && [ -f "$TERMINAL_EXE" ]; then
+        WIN_TERMINAL="C:${TERMINAL_EXE#"$WINEPREFIX/drive_c"}"
+        WIN_TERMINAL="${WIN_TERMINAL//\//\\}"
+        BRIDGE_ARGS+=(--path "$WIN_TERMINAL")
+    fi
+
+    green "Starte MT5-Brücke (Log: logs/bridge.log) ..."
+    "$WINE" "$WINE_PY" mt5_bridge.py "${BRIDGE_ARGS[@]}" > logs/bridge.log 2>&1 &
+    BRIDGE_PID=$!
+
+    for _ in $(seq 1 90); do
+        if port_open; then break; fi
+        if ! kill -0 "$BRIDGE_PID" 2>/dev/null; then
+            red "Die Brücke wurde beendet. Ausgabe:"
+            cat logs/bridge.log
+            yellow "Ist MetaTrader 5 geöffnet und im Demo-Konto eingeloggt? 'Algo Trading' eingeschaltet?"
+            exit 1
+        fi
+        sleep 1
+    done
+    if ! port_open; then
+        red "Brücke nach 90 s nicht erreichbar. Ausgabe:"
+        cat logs/bridge.log
+        exit 1
+    fi
+    green "Brücke bereit:"
+    grep -E "MT5 verbunden|Lausche" logs/bridge.log || true
+fi
+
+MT5_BACKEND=socket .venv/bin/python main.py

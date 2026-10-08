@@ -3,3 +3,5 @@
 __pycache__/
 *.pyc
 logs/
+.cache/
+.mt5_paths
