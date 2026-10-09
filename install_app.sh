@@ -4,6 +4,10 @@
 #
 #    bash install_app.sh              # App bauen + Alias auf den Schreibtisch
 #    bash install_app.sh --entfernen  # App, Schreibtisch-Alias und Autostart entfernen
+#    bash install_app.sh --hierlassen # Projektordner NICHT aus Downloads/Schreibtisch/Dokumente umziehen
+#
+#  Liegt der Projektordner in Downloads, Schreibtisch, Dokumente oder iCloud Drive, zieht
+#  er automatisch nach ~/GoldScalper um (macOS sperrt Apps den Zugriff auf diese Ordner).
 #
 #  Danach genügt ein Doppelklick auf "Gold Scalper" (Schreibtisch, Launchpad,
 #  Spotlight oder Ordner "Programme" im Benutzerordner): Der Bot-Server startet
@@ -80,14 +84,9 @@ is_our_alias() {
     [ -n "$size" ] && [ "$size" -lt 2000000 ]
 }
 
-# =============================================================================
-#  Deinstallation
-# =============================================================================
-if [ "${1:-}" = "--entfernen" ] || [ "${1:-}" = "--uninstall" ] || [ "${1:-}" = "--remove" ]; then
-    step "Gold Scalper entfernen"
-    # Laufenden Server beenden (er hält den Bot an; Positionen bleiben per SL/TP geschützt)
-    server_pids=""
-    stop_port="${GOLD_SCALPER_PORT:-$DEFAULT_PORT}"
+# Laufende App (Server) beenden - der Bot hält an, offene Positionen bleiben per SL/TP geschützt
+stop_running_server() {
+    local server_pids="" stop_port="${GOLD_SCALPER_PORT:-$DEFAULT_PORT}"
     if have curl && have lsof \
             && curl --noproxy '*' -sS -m 3 "http://127.0.0.1:$stop_port/api/health" 2>/dev/null | grep -q 'gold-scalper'; then
         server_pids="$(lsof -nP -t -iTCP:"$stop_port" -sTCP:LISTEN 2>/dev/null || true)"
@@ -101,6 +100,25 @@ if [ "${1:-}" = "--entfernen" ] || [ "${1:-}" = "--uninstall" ] || [ "${1:-}" = 
         yellow "Laufende App wird beendet ..."
         sleep 3
     fi
+}
+
+# Name des von macOS geschützten Ordners, in dem $1 liegt (sonst Rückgabe 1)
+protected_folder() {
+    case "$1/" in
+        "$HOME/Downloads/"*) echo "Downloads" ;;
+        "$HOME/Desktop/"*) echo "Schreibtisch" ;;
+        "$HOME/Documents/"*) echo "Dokumente" ;;
+        "$HOME/Library/Mobile Documents/"*) echo "iCloud Drive" ;;
+        *) return 1 ;;
+    esac
+}
+
+# =============================================================================
+#  Deinstallation
+# =============================================================================
+if [ "${1:-}" = "--entfernen" ] || [ "${1:-}" = "--uninstall" ] || [ "${1:-}" = "--remove" ]; then
+    step "Gold Scalper entfernen"
+    stop_running_server
     if [ -d "$APP_DIR" ]; then
         rm -rf "$APP_DIR"
         green "OK: $APP_DIR entfernt"
@@ -132,6 +150,81 @@ fi
 
 if [ "$IS_MAC" -ne 1 ]; then
     yellow "Hinweis: Dies ist kein Mac - die App wird trotzdem gebaut (nur zum Testen)."
+fi
+
+# =============================================================================
+#  Umzug aus Downloads / Schreibtisch / Dokumente / iCloud
+# =============================================================================
+# macOS sperrt per Doppelklick gestarteten Apps den Zugriff auf diese Ordner
+# ("Operation not permitted"). Das Terminal darf es - die App nicht. Deshalb zieht
+# der Bot einmalig in einen eigenen Ordner im Benutzerordner um (Standard: ~/GoldScalper).
+KEEP_LOCATION=0
+for arg in ${@+"$@"}; do
+    case "$arg" in
+        --hierlassen|--keep-location) KEEP_LOCATION=1 ;;
+    esac
+done
+if folder_name="$(protected_folder "$PROJECT_DIR")" && [ "$KEEP_LOCATION" -eq 0 ]; then
+    TARGET_DIR="${GOLD_SCALPER_HOME:-$HOME/GoldScalper}"
+    OLD_DIR="$PROJECT_DIR"
+    step "Umzug: Bot-Ordner aus '$folder_name' nach $TARGET_DIR"
+    echo "macOS erlaubt einer per Doppelklick gestarteten App keinen Zugriff auf den Ordner"
+    echo "'$folder_name'. Der Bot zieht deshalb einmalig um - mit allem Drum und Dran"
+    echo "(Python-Umgebung, MT5-Brücke, Zugangsdaten, Einstellungen, Logs)."
+    if protected_folder "$TARGET_DIR" >/dev/null; then
+        red "Zielordner $TARGET_DIR liegt selbst in einem geschützten Ordner - bitte GOLD_SCALPER_HOME anders setzen."
+        exit 1
+    fi
+    if [ -e "$TARGET_DIR" ] || [ -L "$TARGET_DIR" ]; then
+        if [ -d "$TARGET_DIR" ] && [ ! -L "$TARGET_DIR" ] && [ -z "$(ls -A "$TARGET_DIR" 2>/dev/null)" ]; then
+            rmdir "$TARGET_DIR"
+        else
+            red "Der Ordner $TARGET_DIR existiert bereits und ist nicht leer."
+            red "Bitte ihn umbenennen (oder den Inhalt prüfen) und dieses Skript erneut starten."
+            exit 1
+        fi
+    fi
+    yellow "Falls der Bot noch im Terminal läuft (bash start.sh / bot): dort vorher Strg+C drücken."
+    stop_running_server
+    if ! mv "$OLD_DIR" "$TARGET_DIR"; then
+        red "Umzug fehlgeschlagen - es wurde nichts verändert. Bitte erneut versuchen."
+        exit 1
+    fi
+    cd "$TARGET_DIR"
+    PROJECT_DIR="$(pwd -P)"
+    PY="$PROJECT_DIR/.venv/bin/python"
+    green "OK: Bot liegt jetzt in $PROJECT_DIR"
+    # Terminal-Kurzbefehl (z. B. alias bot='bash ~/Downloads/xauusd-scalper-bot/start.sh') umstellen
+    for rc in "$HOME/.zshrc" "$HOME/.bash_profile" "$HOME/.bashrc"; do
+        [ -f "$rc" ] || continue
+        if [ -x "$PY" ] && "$PY" - "$rc" "$OLD_DIR" "$PROJECT_DIR" "$HOME" <<'RC_EOF'
+import sys
+rc, old, new, home = sys.argv[1:5]
+old_tilde = "~" + old[len(home):] if old.startswith(home + "/") else None
+with open(rc, encoding="utf-8", errors="surrogateescape") as f:
+    lines = f.readlines()
+changed = False
+for i, line in enumerate(lines):
+    if not line.lstrip().startswith("alias "):
+        continue
+    new_line = line.replace(old + "/", new + "/")
+    if old_tilde:
+        new_line = new_line.replace(old_tilde + "/", new + "/")
+    if new_line != line:
+        lines[i] = new_line
+        changed = True
+if not changed:
+    sys.exit(1)
+with open(rc + ".goldscalper.bak", "w", encoding="utf-8", errors="surrogateescape") as f:
+    with open(rc, encoding="utf-8", errors="surrogateescape") as orig:
+        f.write(orig.read())
+with open(rc, "w", encoding="utf-8", errors="surrogateescape") as f:
+    f.writelines(lines)
+RC_EOF
+        then
+            green "OK: Terminal-Kurzbefehl in $(basename "$rc") auf den neuen Ordner umgestellt"
+        fi
+    done
 fi
 
 # =============================================================================
@@ -395,7 +488,21 @@ os.execv(sys.argv[1], sys.argv[1:])' "$PY" "$SERVER" --no-browser --port "$PORT"
         else
             reason="Der Server wurde unerwartet beendet."
         fi
-        dialog "Gold Scalper konnte nicht gestartet werden.${NL}${reason}${NL}${NL}Letzte Zeilen aus ${LOG}:${NL}${NL}${tail_text:-(keine Ausgabe)}" "$LOG"
+        case "$tail_text" in
+            *"Operation not permitted"*)
+                case "$PROJECT_DIR/" in
+                    "$HOME/Downloads/"*|"$HOME/Desktop/"*|"$HOME/Documents/"*|"$HOME/Library/Mobile Documents/"*)
+                        dialog "macOS erlaubt Gold Scalper keinen Zugriff auf den Ordner, in dem der Bot liegt:${NL}${NL}${PROJECT_DIR}${NL}${NL}(Downloads, Schreibtisch und Dokumente sind für Apps gesperrt.)${NL}${NL}Lösung - einmal im Terminal eingeben:${NL}${NL}bash \"${PROJECT_DIR}/install_app.sh\"${NL}${NL}Der Bot zieht dann nach ~/GoldScalper um und die App startet danach normal." "$LOG"
+                        ;;
+                    *)
+                        dialog "macOS verweigert Gold Scalper den Zugriff auf:${NL}${NL}${PROJECT_DIR}${NL}${NL}Bitte in den Systemeinstellungen unter 'Datenschutz & Sicherheit' > 'Dateien und Ordner' bzw. 'Festplattenvollzugriff' Gold Scalper erlauben - oder den Ordner nach ~/GoldScalper verschieben und dort einmal 'bash install_app.sh' ausführen." "$LOG"
+                        ;;
+                esac
+                ;;
+            *)
+                dialog "Gold Scalper konnte nicht gestartet werden.${NL}${reason}${NL}${NL}Letzte Zeilen aus ${LOG}:${NL}${NL}${tail_text:-(keine Ausgabe)}" "$LOG"
+                ;;
+        esac
         exit 1
     fi
     note "Server gestartet (PID $server_pid)"
@@ -537,6 +644,6 @@ green " Fenster schließen = Bot läuft weiter. Ganz beenden: F12 in der App."
 green "================================================================"
 if [ "$IS_MAC" -eq 1 ]; then
     echo
-    yellow "Beim ersten Start fragt macOS evtl. nach Zugriff auf den Ordner"
-    yellow "(z. B. 'Downloads') - bitte mit 'OK' erlauben."
+    yellow "Der Bot liegt in: $PROJECT_DIR"
+    yellow "Im Terminal ab jetzt:  cd \"$PROJECT_DIR\""
 fi

@@ -17,10 +17,18 @@ Scanlines, Laufband, F-Tasten-Leiste). Ein Doppelklick genügt, das Terminal wir
 ### Einmalig installieren
 
 ```bash
-cd ~/Downloads/xauusd-scalper-bot
+cd ~/Downloads/xauusd-scalper-bot   # bzw. ~/GoldScalper nach dem ersten Umzug
 bash setup_mac.sh      # richtet alles ein und legt ganz am Ende auch die App an
 bash install_app.sh    # ... oder nur die App anlegen/erneuern (wenn setup_mac.sh schon gelaufen ist)
 ```
+
+**Umzug nach `~/GoldScalper`:** macOS sperrt per Doppelklick gestarteten Apps den Zugriff auf
+„Downloads“, „Schreibtisch“, „Dokumente“ und iCloud Drive (Fehler *Operation not permitted*).
+Liegt der Bot dort, verschiebt `install_app.sh` ihn deshalb automatisch nach `~/GoldScalper` –
+inklusive Python-Umgebung, MT5-Brücke, Zugangsdaten, Einstellungen und Logs; ein Terminal-Kurzbefehl
+wie `alias bot=...` in `~/.zshrc` wird mit umgestellt (Sicherung: `~/.zshrc.goldscalper.bak`).
+Anderer Zielordner: `GOLD_SCALPER_HOME=~/MeinOrdner bash install_app.sh`; Umzug verhindern:
+`bash install_app.sh --hierlassen`. Danach im Terminal immer `cd ~/GoldScalper`.
 
 Danach gibt es **„Gold Scalper“** als Symbol auf dem Schreibtisch (Alias) und in
 `~/Applications` (Ordner „Programme“ im Benutzerordner – auch über Launchpad und Spotlight zu
@@ -34,8 +42,8 @@ finden). Tipp: Die App von dort ins Dock ziehen.
    installiert ist, sonst im Standard-Browser (Safari).
 3. **F5 START** – die MT5-Brücke wird automatisch mitgestartet.
 
-* Beim allerersten Start fragt macOS evtl., ob „Gold Scalper“ auf den Ordner „Downloads“ (bzw. den
-  Ordner, in dem das Projekt liegt) zugreifen darf → **OK** klicken.
+* Meldet die App „macOS erlaubt Gold Scalper keinen Zugriff …“, liegt der Bot noch in einem
+  gesperrten Ordner → einmal `bash install_app.sh` im Terminal ausführen (zieht nach `~/GoldScalper` um).
 * **Fenster schließen ≠ Bot stoppen:** Der Bot arbeitet im Hintergrund weiter. Ein erneuter
   Doppelklick öffnet das Fenster wieder. Ganz beenden: **F12 „App beenden“** (oder ⌥ Q) in der App.
 * Klappt der Start nicht, zeigt die App eine Meldung mit den letzten Zeilen aus `logs/app.log`
