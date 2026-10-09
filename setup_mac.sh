@@ -28,6 +28,21 @@ yellow() { printf "\033[1;33m%s\033[0m\n" "$*"; }
 red() { printf "\033[1;31m%s\033[0m\n" "$*"; }
 step() { printf "\n\033[1;36m==> %s\033[0m\n" "$*"; }
 
+# Update-Ordner in Downloads/Schreibtisch/Dokumente, während der Bot schon in ~/GoldScalper
+# eingerichtet ist? Dann keine zweite Installation anlegen - install_app.sh spielt das Update ein.
+GS_HOME="${GOLD_SCALPER_HOME:-$HOME/GoldScalper}"
+shopt -s nocasematch
+case "$(pwd -P)" in
+    "$HOME/Downloads/"?*|"$HOME/Desktop/"?*|"$HOME/Documents/"?*|"$HOME/Library/Mobile Documents/"*/?*)
+        if [ -f "$GS_HOME/app_server.py" ] && [ -f "$GS_HOME/install_app.sh" ] && [ -f install_app.sh ]; then
+            shopt -u nocasematch
+            yellow "Der Bot ist bereits in $GS_HOME eingerichtet - spiele dieses Update dort ein ..."
+            exec bash install_app.sh
+        fi
+        ;;
+esac
+shopt -u nocasematch
+
 # -----------------------------------------------------------------------------
 step "1/5  Python für den Bot prüfen"
 if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then

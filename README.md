@@ -30,6 +30,11 @@ wie `alias bot=...` in `~/.zshrc` wird mit umgestellt (Sicherung: `~/.zshrc.gold
 Anderer Zielordner: `GOLD_SCALPER_HOME=~/MeinOrdner bash install_app.sh`; Umzug verhindern:
 `bash install_app.sh --hierlassen`. Danach im Terminal immer `cd ~/GoldScalper`.
 
+**Updates einspielen:** neue ZIP-Datei nach `~/GoldScalper` entpacken und dort die App neu bauen:
+`unzip -o ~/Downloads/<update>.zip -d ~/GoldScalper && cd ~/GoldScalper && bash install_app.sh`.
+(Wird ein Update versehentlich wieder nach Downloads entpackt, übernimmt `install_app.sh` nur die
+Programmdateien nach `~/GoldScalper` – Zugangsdaten, Einstellungen und Journal bleiben erhalten.)
+
 Danach gibt es **„Gold Scalper“** als Symbol auf dem Schreibtisch (Alias) und in
 `~/Applications` (Ordner „Programme“ im Benutzerordner – auch über Launchpad und Spotlight zu
 finden). Tipp: Die App von dort ins Dock ziehen.
@@ -144,7 +149,7 @@ bash start.sh                    # klassisches Text-Dashboard (funktioniert weit
 ## Schnellstart auf dem Mac (automatisch)
 
 ```bash
-cd ~/Downloads/xauusd-scalper-bot
+cd ~/GoldScalper      # vor dem ersten install_app.sh: ~/Downloads/xauusd-scalper-bot
 bash setup_mac.sh     # einmalig: Python-Pakete, Wine der MT5-App finden, Windows-Python + MetaTrader5 installieren
 bash start.sh         # jedes Mal: startet MT5-Brücke + Bot, Strg+C beendet beides
 bash start.sh --sim   # Test ohne MT5 (Simulator)

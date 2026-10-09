@@ -102,15 +102,199 @@ stop_running_server() {
     fi
 }
 
-# Name des von macOS geschützten Ordners, in dem $1 liegt (sonst Rückgabe 1)
+# Name des von macOS geschützten Ordners, in dem $1 liegt (sonst Rückgabe 1).
+# Nur echte Unterordner zählen (nie der geschützte Ordner selbst); Groß-/Kleinschreibung egal.
 protected_folder() {
-    case "$1/" in
-        "$HOME/Downloads/"*) echo "Downloads" ;;
-        "$HOME/Desktop/"*) echo "Schreibtisch" ;;
-        "$HOME/Documents/"*) echo "Dokumente" ;;
-        "$HOME/Library/Mobile Documents/"*) echo "iCloud Drive" ;;
-        *) return 1 ;;
+    local p="$1" name="" rc=1
+    shopt -s nocasematch
+    case "$p" in
+        "$HOME/Downloads/"?*) name="Downloads" ;;
+        "$HOME/Desktop/"?*) name="Schreibtisch" ;;
+        "$HOME/Documents/"?*) name="Dokumente" ;;
+        "$HOME/Library/Mobile Documents/"*/?*) name="iCloud Drive" ;;
     esac
+    shopt -u nocasematch
+    if [ -n "$name" ]; then echo "$name"; rc=0; fi
+    return $rc
+}
+
+# 0, wenn $1 genau einer der geschützten Ordner selbst ist (Dateien lose darin entpackt)
+is_protected_root() {
+    local p h rest
+    p="$(printf '%s' "${1%/}" | tr '[:upper:]' '[:lower:]')"
+    h="$(printf '%s' "$HOME" | tr '[:upper:]' '[:lower:]')"
+    case "$p" in
+        "$h/downloads"|"$h/desktop"|"$h/documents"|"$h/library/mobile documents") return 0 ;;
+    esac
+    # iCloud: ~/Library/Mobile Documents/<Container> selbst (z. B. com~apple~CloudDocs)
+    rest="${p#"$h/library/mobile documents/"}"
+    if [ "$rest" != "$p" ] && [ "${rest#*/}" = "$rest" ]; then return 0; fi
+    return 1
+}
+
+# 0, wenn in $1 eine Gold-Scalper-Installation liegt
+is_install() {
+    [ -f "$1/app_server.py" ] && [ -f "$1/install_app.sh" ]
+}
+
+# Ordner leer (Finder-Dateien .DS_Store / .localized zählen nicht)?
+dir_effectively_empty() {
+    local entry
+    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        case "$(basename "$entry")" in
+            .DS_Store|.localized) ;;
+            *) return 1 ;;
+        esac
+    done
+    return 0
+}
+
+# Einträge in $1, die nicht zum Bot gehören (eine Zeile pro Eintrag)
+foreign_entries() {
+    local entry name
+    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        name="$(basename "$entry")"
+        case "$name" in
+            *.py|*.sh|*.md|*.txt|*.zip|web|logs|.venv|.env|.env.*|.mt5_paths|settings.json|settings.json.*|.cache|__pycache__|.git|.gitignore|.DS_Store|.localized|build) ;;
+            *) echo "$name" ;;
+        esac
+    done
+}
+
+# PIDs (ohne Shells und ohne dieses Skript), deren Arbeitsordner $1 ist oder die $1/app_server.py ausführen
+procs_in_dir() {
+    local dir="$1" pid cmd comm out=""
+    local pids=""
+    if have lsof; then
+        pids="$(lsof -a -d cwd -t "$dir" 2>/dev/null || true)"
+    fi
+    if have pgrep; then
+        pids="$pids $(pgrep -f "$dir/app_server.py" 2>/dev/null || true)"
+    fi
+    for pid in $pids; do
+        [ "$pid" = "$$" ] && continue
+        case " $out " in *" $pid "*) continue ;; esac
+        comm="$(ps -p "$pid" -o comm= 2>/dev/null || true)"
+        case "$(basename "${comm#-}")" in
+            zsh|bash|sh|login|tcsh|csh|fish|caffeinate|"") continue ;;
+        esac
+        # nur Programme des Bots zählen (Python, Wine/MT5-Brücke), nicht z. B. Editor oder grep
+        cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+        case "$cmd" in
+            *[Pp]ython*|*wine*|*Wine*|*mt5_bridge*|*app_server*|*main.py*|*start.sh*) ;;
+            *) continue ;;
+        esac
+        out="$out $pid"
+    done
+    echo $out
+}
+
+# Gold-Scalper-Server aus Ordner $1 sauber beenden und warten, bis er weg ist (max. 75 s).
+# Offene Positionen bleiben dabei per SL/TP geschützt (außer CLOSE_ON_EXIT=true).
+stop_servers_in() {
+    local dir="$1" pids="" pid cmd waited=0 alive
+    for pid in $(procs_in_dir "$dir"); do
+        cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+        case "$cmd" in *app_server.py*) pids="$pids $pid" ;; esac
+    done
+    [ -n "$pids" ] || return 0
+    yellow "Laufende Gold-Scalper-App wird beendet (offene Positionen bleiben per SL/TP geschützt) ..."
+    # shellcheck disable=SC2086
+    kill $pids 2>/dev/null || true
+    while [ "$waited" -lt 150 ]; do
+        alive=0
+        for pid in $pids; do
+            if kill -0 "$pid" 2>/dev/null; then alive=1; fi
+        done
+        [ "$alive" -eq 0 ] && return 0
+        sleep 0.5
+        waited=$((waited + 1))
+    done
+    red "Die App hat sich nach 75 Sekunden nicht beendet."
+    return 1
+}
+
+# Andere Programme (Bot im Terminal, MT5-Brücke ...), die noch im Ordner $1 laufen -> Abbruch
+refuse_if_busy() {
+    local dir="$1" pids pid
+    pids="$(procs_in_dir "$dir")"
+    [ -z "$pids" ] && return 0
+    red "Im Ordner $dir laufen noch Programme des Bots:"
+    for pid in $pids; do
+        printf '   %s\n' "$(ps -p "$pid" -o pid=,command= 2>/dev/null | cut -c 1-150)"
+    done
+    red "Bitte den Bot dort zuerst beenden (im Terminal-Fenster des Bots: Strg+C;"
+    red "in der App: F12) und dieses Skript danach erneut starten."
+    return 1
+}
+
+# Pfade in Textdateien unter .venv/bin vom alten auf den neuen Ordner umstellen (activate, pip ...)
+fix_venv_paths() {
+    local py="$1" old="$2" new="$3"
+    "$py" - "$new/.venv/bin" "$old/.venv" "$new/.venv" <<'VENV_EOF' >/dev/null 2>&1 || true
+import os, sys
+bindir, old, new = sys.argv[1:4]
+for name in os.listdir(bindir):
+    path = os.path.join(bindir, name)
+    if os.path.islink(path) or not os.path.isfile(path) or os.path.getsize(path) > 1_000_000:
+        continue
+    with open(path, "rb") as f:
+        data = f.read()
+    if b"\0" in data[:4096] or old.encode() not in data:
+        continue
+    mode = os.stat(path).st_mode
+    with open(path, "wb") as f:
+        f.write(data.replace(old.encode(), new.encode()))
+    os.chmod(path, mode)
+VENV_EOF
+}
+
+# Shell-Kurzbefehle (alias ...) in ~/.zshrc usw. vom alten auf den neuen Ordner umstellen
+fix_shell_aliases() {
+    local py="$1" old="$2" new="$3" rc result helper
+    helper="$(mktemp "${TMPDIR:-/tmp}/goldscalper-alias.XXXXXX")" || return 0
+    # Python-Code bewusst in eine Datei (bash 3.2 verträgt Here-Docs in $(...) schlecht)
+    cat > "$helper" <<'RC_EOF'
+import re, shutil, sys
+rc, old, new, home = sys.argv[1:5]
+forms = [old]
+if old.startswith(home + "/"):
+    rel = old[len(home):]
+    forms += ["~" + rel, "$HOME" + rel, "${HOME}" + rel]
+pat = re.compile("(?:" + "|".join(re.escape(f) for f in forms) + r")(?=$|[/\s'\";&|)])")
+with open(rc, encoding="utf-8", errors="surrogateescape", newline="") as f:
+    lines = f.readlines()
+changed = 0
+for i, line in enumerate(lines):
+    if line.lstrip().startswith("alias "):
+        new_line = pat.sub(lambda m: new, line)
+        if new_line != line:
+            lines[i] = new_line
+            changed += 1
+left = [str(i + 1) for i, line in enumerate(lines)
+        if not line.lstrip().startswith("#") and pat.search(line)]
+if changed:
+    shutil.copy2(rc, rc + ".goldscalper.bak")
+    with open(rc, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+        f.writelines(lines)
+print("changed=%d left=%s" % (changed, ",".join(left)))
+RC_EOF
+    for rc in "$HOME/.zshrc" "$HOME/.bash_profile" "$HOME/.bashrc" "$HOME/.zprofile"; do
+        [ -f "$rc" ] || continue
+        result="$("$py" "$helper" "$rc" "$old" "$new" "$HOME" 2>/dev/null || true)"
+        case "$result" in
+            changed=0*|"") ;;
+            *) green "OK: Terminal-Kurzbefehl in $(basename "$rc") umgestellt - gilt ab einem NEUEN Terminal-Fenster" ;;
+        esac
+        case "$result" in
+            *left=[0-9]*)
+                yellow "Hinweis: $(basename "$rc") erwähnt den alten Ordner noch (Zeile ${result##*left=}) - bitte dort von Hand anpassen."
+                ;;
+        esac
+    done
+    rm -f "$helper"
 }
 
 # =============================================================================
@@ -153,78 +337,132 @@ if [ "$IS_MAC" -ne 1 ]; then
 fi
 
 # =============================================================================
-#  Umzug aus Downloads / Schreibtisch / Dokumente / iCloud
+#  Umzug aus Downloads / Schreibtisch / Dokumente / iCloud  (bzw. Update einspielen)
 # =============================================================================
 # macOS sperrt per Doppelklick gestarteten Apps den Zugriff auf diese Ordner
-# ("Operation not permitted"). Das Terminal darf es - die App nicht. Deshalb zieht
-# der Bot einmalig in einen eigenen Ordner im Benutzerordner um (Standard: ~/GoldScalper).
+# ("Operation not permitted"). Das Terminal darf es - die App nicht. Deshalb lebt der
+# Bot in einem eigenen Ordner im Benutzerordner (Standard: ~/GoldScalper).
 KEEP_LOCATION=0
 for arg in ${@+"$@"}; do
     case "$arg" in
         --hierlassen|--keep-location) KEEP_LOCATION=1 ;;
     esac
 done
-if folder_name="$(protected_folder "$PROJECT_DIR")" && [ "$KEEP_LOCATION" -eq 0 ]; then
-    TARGET_DIR="${GOLD_SCALPER_HOME:-$HOME/GoldScalper}"
+TARGET_DIR="${GOLD_SCALPER_HOME:-$HOME/GoldScalper}"
+TARGET_DIR="${TARGET_DIR%/}"
+
+if [ "$KEEP_LOCATION" -eq 0 ] && is_protected_root "$PROJECT_DIR"; then
+    red "Die Bot-Dateien liegen lose direkt im Ordner $PROJECT_DIR."
+    red "So kann die App nicht laufen. Bitte die ZIP-Datei in einen eigenen Ordner entpacken:"
+    red "     unzip -o <ZIP-Datei> -d \"$TARGET_DIR\" && cd \"$TARGET_DIR\" && bash install_app.sh"
+    exit 1
+fi
+
+if [ "$KEEP_LOCATION" -eq 0 ] && folder_name="$(protected_folder "$PROJECT_DIR")"; then
     OLD_DIR="$PROJECT_DIR"
+    if protected_folder "$TARGET_DIR" >/dev/null || is_protected_root "$TARGET_DIR"; then
+        red "Zielordner $TARGET_DIR liegt selbst in einem für Apps gesperrten Ordner - bitte GOLD_SCALPER_HOME anders setzen."
+        exit 1
+    fi
+    foreign="$(foreign_entries "$OLD_DIR")"
+    if [ -n "$foreign" ]; then
+        red "Im Ordner $OLD_DIR liegen auch Dateien, die nicht zum Bot gehören:"
+        printf '%s\n' "$foreign" | head -n 10 | sed 's/^/   /'
+        red "Damit nichts Fremdes mit umzieht, bitte den Bot in einen eigenen Ordner entpacken:"
+        red "     unzip -o <ZIP-Datei> -d \"$TARGET_DIR\" && cd \"$TARGET_DIR\" && bash install_app.sh"
+        exit 1
+    fi
+
+    if is_install "$TARGET_DIR"; then
+        # ---- Update: der Bot wohnt schon in TARGET_DIR -> nur den Programmcode übernehmen ----
+        step "Update: neue Programmdateien aus '$folder_name' nach $TARGET_DIR übernehmen"
+        echo "Der Bot ist bereits in $TARGET_DIR eingerichtet. Zugangsdaten (.env), Einstellungen,"
+        echo "Trade-Journal, Python-Umgebung und MT5-Brücke dort bleiben unverändert."
+        TPY="$TARGET_DIR/.venv/bin/python"
+        if [ ! -x "$TPY" ]; then TPY="$PY"; fi
+        if [ ! -x "$TPY" ]; then TPY="$(command -v python3 || true)"; fi
+        if [ -z "$TPY" ]; then
+            red "Kein Python gefunden - bitte in $TARGET_DIR einmal 'bash setup_mac.sh' ausführen."
+            exit 1
+        fi
+        stop_servers_in "$TARGET_DIR" || { red "Update abgebrochen - es wurde nichts verändert."; exit 1; }
+        if ! "$TPY" - "$OLD_DIR" "$TARGET_DIR" <<'COPY_EOF'
+import os, shutil, sys
+src, dst = sys.argv[1:3]
+keep = {".venv", ".env", ".mt5_paths", "settings.json", "settings.json.tmp", "logs", ".cache", ".git",
+        "__pycache__", ".DS_Store", ".localized", "build"}
+n = 0
+for root, dirs, files in os.walk(src):
+    rel = os.path.relpath(root, src)
+    if rel == ".":
+        dirs[:] = [d for d in dirs if d not in keep]
+        files = [f for f in files if f not in keep and not f.endswith(".zip")]
+    dirs[:] = [d for d in dirs if d not in ("__pycache__", ".DS_Store")]
+    target_root = dst if rel == "." else os.path.join(dst, rel)
+    os.makedirs(target_root, exist_ok=True)
+    for f in files:
+        if f in (".DS_Store",):
+            continue
+        shutil.copy2(os.path.join(root, f), os.path.join(target_root, f))
+        n += 1
+print("%d Dateien aktualisiert" % n)
+COPY_EOF
+        then
+            red "Update fehlgeschlagen - bitte erneut versuchen."
+            exit 1
+        fi
+        if [ ! -d "$OLD_DIR/.venv" ] && [ ! -f "$OLD_DIR/settings.json" ] && [ ! -d "$OLD_DIR/logs" ] \
+                && [ ! -f "$OLD_DIR/.mt5_paths" ]; then
+            rm -rf "$OLD_DIR"
+            green "OK: Update übernommen, Entpack-Ordner in '$folder_name' aufgeräumt"
+        else
+            green "OK: Update übernommen"
+            yellow "Der Ordner $OLD_DIR wird nicht mehr gebraucht und kann in den Papierkorb."
+        fi
+        cd "$TARGET_DIR"
+        PROJECT_DIR="$(pwd -P)"
+        PY="$PROJECT_DIR/.venv/bin/python"
+        exec bash "$PROJECT_DIR/install_app.sh" --hierlassen
+    fi
+
+    # ---- Erster Umzug: kompletter Bot-Ordner zieht nach TARGET_DIR ----
     step "Umzug: Bot-Ordner aus '$folder_name' nach $TARGET_DIR"
     echo "macOS erlaubt einer per Doppelklick gestarteten App keinen Zugriff auf den Ordner"
     echo "'$folder_name'. Der Bot zieht deshalb einmalig um - mit allem Drum und Dran"
-    echo "(Python-Umgebung, MT5-Brücke, Zugangsdaten, Einstellungen, Logs)."
-    if protected_folder "$TARGET_DIR" >/dev/null; then
-        red "Zielordner $TARGET_DIR liegt selbst in einem geschützten Ordner - bitte GOLD_SCALPER_HOME anders setzen."
+    echo "(Python-Umgebung, MT5-Brücke, Zugangsdaten, Einstellungen, Trade-Journal)."
+    if [ ! -x "$PY" ] || [ ! -f "$PROJECT_DIR/app_server.py" ]; then
+        red "Dieser Ordner ist noch nicht eingerichtet (.venv fehlt) - bitte zuerst hier ausführen:"
+        red "     bash setup_mac.sh"
         exit 1
     fi
     if [ -e "$TARGET_DIR" ] || [ -L "$TARGET_DIR" ]; then
-        if [ -d "$TARGET_DIR" ] && [ ! -L "$TARGET_DIR" ] && [ -z "$(ls -A "$TARGET_DIR" 2>/dev/null)" ]; then
+        if [ -d "$TARGET_DIR" ] && [ ! -L "$TARGET_DIR" ] && dir_effectively_empty "$TARGET_DIR"; then
+            rm -f "$TARGET_DIR/.DS_Store" "$TARGET_DIR/.localized"
             rmdir "$TARGET_DIR"
         else
-            red "Der Ordner $TARGET_DIR existiert bereits und ist nicht leer."
-            red "Bitte ihn umbenennen (oder den Inhalt prüfen) und dieses Skript erneut starten."
+            red "Am Zielort $TARGET_DIR liegt bereits etwas anderes (kein Gold Scalper)."
+            red "Bitte diesen Ordner prüfen/umbenennen - oder ein anderes Ziel wählen:"
+            red "     GOLD_SCALPER_HOME=~/GoldScalperBot bash install_app.sh"
             exit 1
         fi
     fi
-    yellow "Falls der Bot noch im Terminal läuft (bash start.sh / bot): dort vorher Strg+C drücken."
-    stop_running_server
+    stop_servers_in "$OLD_DIR" || { red "Umzug abgebrochen - es wurde nichts verändert."; exit 1; }
+    refuse_if_busy "$OLD_DIR" || { red "Umzug abgebrochen - es wurde nichts verändert."; exit 1; }
     if ! mv "$OLD_DIR" "$TARGET_DIR"; then
-        red "Umzug fehlgeschlagen - es wurde nichts verändert. Bitte erneut versuchen."
+        if [ -e "$TARGET_DIR" ]; then
+            red "Umzug fehlgeschlagen - in $TARGET_DIR liegt evtl. eine unvollständige Kopie."
+            red "Der Original-Ordner $OLD_DIR ist maßgeblich; die Kopie bitte prüfen und löschen."
+        else
+            red "Umzug fehlgeschlagen - es wurde nichts verändert. Bitte erneut versuchen."
+        fi
         exit 1
     fi
     cd "$TARGET_DIR"
     PROJECT_DIR="$(pwd -P)"
     PY="$PROJECT_DIR/.venv/bin/python"
     green "OK: Bot liegt jetzt in $PROJECT_DIR"
-    # Terminal-Kurzbefehl (z. B. alias bot='bash ~/Downloads/xauusd-scalper-bot/start.sh') umstellen
-    for rc in "$HOME/.zshrc" "$HOME/.bash_profile" "$HOME/.bashrc"; do
-        [ -f "$rc" ] || continue
-        if [ -x "$PY" ] && "$PY" - "$rc" "$OLD_DIR" "$PROJECT_DIR" "$HOME" <<'RC_EOF'
-import sys
-rc, old, new, home = sys.argv[1:5]
-old_tilde = "~" + old[len(home):] if old.startswith(home + "/") else None
-with open(rc, encoding="utf-8", errors="surrogateescape") as f:
-    lines = f.readlines()
-changed = False
-for i, line in enumerate(lines):
-    if not line.lstrip().startswith("alias "):
-        continue
-    new_line = line.replace(old + "/", new + "/")
-    if old_tilde:
-        new_line = new_line.replace(old_tilde + "/", new + "/")
-    if new_line != line:
-        lines[i] = new_line
-        changed = True
-if not changed:
-    sys.exit(1)
-with open(rc + ".goldscalper.bak", "w", encoding="utf-8", errors="surrogateescape") as f:
-    with open(rc, encoding="utf-8", errors="surrogateescape") as orig:
-        f.write(orig.read())
-with open(rc, "w", encoding="utf-8", errors="surrogateescape") as f:
-    f.writelines(lines)
-RC_EOF
-        then
-            green "OK: Terminal-Kurzbefehl in $(basename "$rc") auf den neuen Ordner umgestellt"
-        fi
-    done
+    fix_venv_paths "$PY" "$OLD_DIR" "$PROJECT_DIR"
+    fix_shell_aliases "$PY" "$OLD_DIR" "$PROJECT_DIR"
 fi
 
 # =============================================================================
@@ -490,6 +728,7 @@ os.execv(sys.argv[1], sys.argv[1:])' "$PY" "$SERVER" --no-browser --port "$PORT"
         fi
         case "$tail_text" in
             *"Operation not permitted"*)
+                shopt -s nocasematch
                 case "$PROJECT_DIR/" in
                     "$HOME/Downloads/"*|"$HOME/Desktop/"*|"$HOME/Documents/"*|"$HOME/Library/Mobile Documents/"*)
                         dialog "macOS erlaubt Gold Scalper keinen Zugriff auf den Ordner, in dem der Bot liegt:${NL}${NL}${PROJECT_DIR}${NL}${NL}(Downloads, Schreibtisch und Dokumente sind für Apps gesperrt.)${NL}${NL}Lösung - einmal im Terminal eingeben:${NL}${NL}bash \"${PROJECT_DIR}/install_app.sh\"${NL}${NL}Der Bot zieht dann nach ~/GoldScalper um und die App startet danach normal." "$LOG"
@@ -498,6 +737,7 @@ os.execv(sys.argv[1], sys.argv[1:])' "$PY" "$SERVER" --no-browser --port "$PORT"
                         dialog "macOS verweigert Gold Scalper den Zugriff auf:${NL}${NL}${PROJECT_DIR}${NL}${NL}Bitte in den Systemeinstellungen unter 'Datenschutz & Sicherheit' > 'Dateien und Ordner' bzw. 'Festplattenvollzugriff' Gold Scalper erlauben - oder den Ordner nach ~/GoldScalper verschieben und dort einmal 'bash install_app.sh' ausführen." "$LOG"
                         ;;
                 esac
+                shopt -u nocasematch
                 ;;
             *)
                 dialog "Gold Scalper konnte nicht gestartet werden.${NL}${reason}${NL}${NL}Letzte Zeilen aus ${LOG}:${NL}${NL}${tail_text:-(keine Ausgabe)}" "$LOG"
