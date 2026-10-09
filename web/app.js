@@ -1,7 +1,9 @@
 /* ═══════════════════════════════════════════════════════════════════════
-   GOLD SCALPER – Oldschool Trading Terminal (Frontend)
+   GOLD SCALPER – Oberfläche (modernes Dashboard)
    Reines JavaScript, keine Bibliotheken. Spricht mit app_server.py über
    REST (POST mit Header X-Token) und WebSocket (/ws?token=…).
+   Leistung: keine Dauer-Animationen; das Chart wird nur neu gezeichnet, wenn
+   sich seine Daten ändern, und gar nicht, solange das Fenster verborgen ist.
    ═══════════════════════════════════════════════════════════════════════ */
 (function () {
   'use strict';
@@ -60,7 +62,7 @@
   /* Zahl aus einem Eingabefeld, deutsch gelesen: „1.000“ / „1.000,50“ = Tausenderpunkt,
      „2,5“ oder „2.5“ = Dezimalzahl. Uneindeutiges („1,250.5“, „1.2.3“) → null (= ungültig). */
   function parseInputNum(raw) {
-    var t = String(raw == null ? '' : raw).trim().replace(/[\s\u00a0\u202f']/g, '');
+    var t = String(raw == null ? '' : raw).trim().replace(/[\s  ']/g, '');
     if (t === '') return null;
     if (/^[-+]?[1-9]\d{0,2}(\.\d{3})+(,\d*)?$/.test(t)) t = t.replace(/\./g, '').replace(',', '.');
     else if (t.indexOf(',') >= 0) {
@@ -74,11 +76,13 @@
   function toBool(v) {
     if (typeof v === 'boolean') return v;
     if (typeof v === 'number') return v !== 0;
-    if (typeof v === 'string') return /^(1|true|yes|y|on|ja)$/i.test(v.trim());
+    if (typeof v === 'string') return /^(1|true|yes|y|on|ja|an)$/i.test(v.trim());
     return false;
   }
   function arr(v) { return Array.isArray(v) ? v : []; }
   function obj(v) { return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; }
+  function objOrNull(v) { return v && typeof v === 'object' && !Array.isArray(v) ? v : null; }
+  function str(v) { return v == null ? '' : String(v); }
   function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -98,16 +102,24 @@
     if (!el) return;
     if (el._html !== html) { el.innerHTML = html; el._html = html; }
   }
-  function setCls(el, cls, on) {
+  function setCls(el, cls) {
+    if (typeof el === 'string') el = $(el);
+    if (el && el.className !== cls) el.className = cls;
+  }
+  function toggle(el, cls, on) {
     if (typeof el === 'string') el = $(el);
     if (el) el.classList.toggle(cls, !!on);
+  }
+  function show(el, on) {
+    if (typeof el === 'string') el = $(el);
+    if (el && el.hidden === !!on) el.hidden = !on;
   }
   function signCls(el, v) {
     if (typeof el === 'string') el = $(el);
     if (!el) return;
     v = toNum(v);
-    el.classList.toggle('up', v !== null && v > 0);
-    el.classList.toggle('down', v !== null && v < 0);
+    el.classList.toggle('up', v !== null && v > 0.0000001);
+    el.classList.toggle('down', v !== null && v < -0.0000001);
   }
   function mk(tag, cls, html) {
     var e = document.createElement(tag);
@@ -115,6 +127,7 @@
     if (html != null) e.innerHTML = html;
     return e;
   }
+  function icon(name, cls) { return '<svg class="ic' + (cls ? ' ' + cls : '') + '" aria-hidden="true"><use href="#i-' + name + '"/></svg>'; }
 
   /* Zahlen deutsch formatiert */
   var NF = {};
@@ -147,20 +160,12 @@
     var h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
     return h ? h + ':' + pad2(m) + ':' + pad2(s) : m + ':' + pad2(s);
   }
-  function fmtUptime(sec) {
-    sec = toNum(sec);
-    if (sec === null || sec < 0) return '—';
-    sec = Math.floor(sec);
-    var d = Math.floor(sec / 86400);
-    var rest = sec % 86400;
-    var t = pad2(Math.floor(rest / 3600)) + ':' + pad2(Math.floor(rest % 3600 / 60)) + ':' + pad2(rest % 60);
-    return d ? d + 'T ' + t : t;
-  }
   function parseTime(iso) {
     if (iso == null || iso === '') return null;
     var d = isNum(iso) ? new Date(iso > 1e12 ? iso : iso * 1000) : new Date(iso);
     return isNaN(d.getTime()) ? null : d;
   }
+  var WD = ['So', 'Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa'];
   function fmtClock(iso, withSec) {
     var d = parseTime(iso);
     if (!d) return typeof iso === 'string' ? iso.slice(11, 19) || '—' : '—';
@@ -169,25 +174,57 @@
     if (d.toDateString() !== now.toDateString()) t = pad2(d.getDate()) + '.' + pad2(d.getMonth() + 1) + '. ' + t;
     return t;
   }
+  /* Uhrzeit für Termine: heute „14:30“, sonst „Mo 14:30“ */
+  function fmtWhen(d) {
+    if (!d) return '—';
+    var t = pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    return d.toDateString() === new Date().toDateString() ? t : WD[d.getDay()] + ' ' + t;
+  }
+  function minutesText(m) {
+    if (m < 60) return m + ' Min';
+    if (m < 1440) { var h = Math.floor(m / 60), r = m % 60; return h + ' Std' + (r ? ' ' + r + ' Min' : ''); }
+    var dd = Math.floor(m / 1440), hh = Math.floor(m % 1440 / 60);
+    return dd + ' T' + (hh ? ' ' + hh + ' Std' : '');
+  }
+  /* Countdown bis zu einem Zeitpunkt (Sekunden): „in 12 Min“ / „vor 5 Min“ */
+  function fmtIn(sec) {
+    if (sec >= 0) return sec < 60 ? 'in < 1 Min' : 'in ' + minutesText(Math.ceil(sec / 60 - 1e-9));
+    var m = Math.floor(-sec / 60 + 1e-9);
+    return m < 1 ? 'jetzt' : 'vor ' + minutesText(m);
+  }
+  function fmtLeft(sec) {
+    if (sec <= 0) return 'gleich vorbei';
+    return sec < 60 ? 'noch < 1 Min' : 'noch ' + minutesText(Math.ceil(sec / 60 - 1e-9));
+  }
   function fmtSymbol(sym) {
     if (!sym || typeof sym !== 'string') return 'XAU/USD';
     var m = /^([A-Z]{3})([A-Z]{3})(.*)$/.exec(sym.toUpperCase());
     return m ? m[1] + '/' + m[2] + m[3] : sym.toUpperCase();
+  }
+  function safeLink(u) {
+    u = str(u).trim();
+    return /^https?:\/\/[^\s"'<>]+$/i.test(u) ? u : '';
   }
 
   /* ───────────────────────── Zustand ───────────────────────── */
   var S = {
     snap: null,
     hist: { prices: [], equity: [], markers: [] },
+    histSig: '',
+    histVer: 0,
     schema: [],
+    groups: [],
     settings: { env: {}, app: {} },
     connected: false,
     everConnected: false,
     quitting: false,
-    preview: null,          // Live-Vorschau aus dem Setup (theme/crt/sounds)
+    preview: null,          // Live-Vorschau aus den Einstellungen (theme/sounds)
     lastState: 0,
     busy: {},
-    seenClosed: null
+    seenClosed: null,
+    noticeAcked: '',
+    chartMode: 'price',
+    evAll: false
   };
   function snap() { return S.snap || {}; }
   function digits() {
@@ -199,26 +236,38 @@
   function currency() {
     var a = snap().account;
     if (a && a.currency) lastCurrency = String(a.currency);
+    else if (snap().guard && snap().guard.currency) lastCurrency = String(snap().guard.currency);
     else if (!lastCurrency) { var c0 = arr(snap().closed)[0]; if (c0 && c0.currency) lastCurrency = String(c0.currency); }
     return lastCurrency;
   }
-  function curSfx() { var c = currency(); return c ? ' ' + c : ''; }
+  function curSfx() { var c = currency(); return c ? ' ' + (c === 'EUR' ? '€' : c === 'USD' ? '$' : c) : ''; }
   function botPositions() { return arr(snap().positions).filter(function (p) { return p && p.bot !== false; }); }
+  function env() { return obj(S.settings.env); }
 
   var STATUS = {
-    RUNNING: ['LÄUFT', 'green', false],
-    PAUSED: ['PAUSIERT', 'yellow', false],
-    STARTING: ['STARTET …', 'yellow', true],
-    STOPPED: ['GESTOPPT', 'red', false],
-    HALTED: ['ANGEHALTEN', 'red', true],
-    ERROR: ['FEHLER', 'red', true]
+    RUNNING: ['Läuft', 'st-run'],
+    PAUSED: ['Pausiert', 'st-pause'],
+    STARTING: ['Startet …', 'st-wait'],
+    STOPPED: ['Gestoppt', 'st-off'],
+    HALTED: ['Angehalten', 'st-err'],
+    ERROR: ['Fehler', 'st-err']
   };
-  var BACKENDS = { socket: 'MT5-BRÜCKE', sim: 'SIMULATOR', auto: 'AUTO', native: 'MT5', mt5linux: 'MT5 (LINUX)' };
-  var STRATS = { adaptive: 'ADAPTIV', breakout: 'BREAKOUT' };
-  var REGIMES = { TREND: 'TREND', RANGE: 'SEITWÄRTS', NEUTRAL: 'NEUTRAL' };
-  var LAMPS = { ASIA: ['clk-tokyo'], LONDON: ['clk-london'], OVERLAP: ['clk-london', 'clk-ny'], NY: ['clk-ny'] };
+  var BACKENDS = { socket: 'MT5-Brücke', sim: 'Simulator', auto: 'Automatisch', native: 'MT5', mt5linux: 'MT5 (Linux)' };
+  var STRATS = { adaptive: 'Adaptiv', breakout: 'Klassisch' };
+  var REGIMES = { TREND: 'Trend', RANGE: 'Seitwärts', NEUTRAL: 'Neutral' };
+  var CAUTION = { normal: 'Normal', vorsichtig: 'Vorsichtig', sehr_vorsichtig: 'Sehr vorsichtig' };
+  var LEVELS = { NORMAL: ['Normal', 'lv-normal'], VORSICHT: ['Vorsicht', 'lv-vorsicht'], STOPP: ['Stopp', 'lv-stopp'] };
+  var HIDDEN_FIELDS = ['crt_effects'];
+  /* Standardwerte je Vorsichtsstufe (Spezifikation): [Trades/Std., Trades/Tag, Verluste bis Pause] – nur Anzeige ohne laufenden Bot */
+  var CAUTION_DEFAULTS = { normal: [4, 15, 3], vorsichtig: [2, 8, 2], sehr_vorsichtig: [1, 4, 2] };
+  /* Werte, die „Auto (Stufe)“ je Vorsichtsstufe bedeutet [normal, vorsichtig, sehr_vorsichtig] – nur als Anzeige-Hilfe */
+  var LEVEL_DEFAULTS = {
+    MIN_SCORE_BONUS: [0, 0.10, 0.15], MAX_TRADES_PER_HOUR: [4, 2, 1], MAX_TRADES_PER_DAY: [15, 8, 4], CONFIRM_SEC: [2, 3, 5],
+    MIN_RR: [1.2, 1.5, 2.0], COOLDOWN_AFTER_LOSS_MIN: [5, 15, 30], LOSS_STREAK_PAUSE: [3, 2, 2], LOSS_PAUSE_MIN: [30, 60, 120]
+  };
+  var LEVEL_IDX = { normal: 0, vorsichtig: 1, sehr_vorsichtig: 2 };   // aus v1, wirkt im neuen Design nicht mehr
 
-  /* ───────────────────────── Töne (WebAudio, Rechteck-Welle) ───────────────────────── */
+  /* ───────────────────────── Töne (WebAudio, leise Sinus-Töne) ───────────────────────── */
   var Sound = {
     ctx: null, master: null, enabled: true, muted: false,
     unlock: function () {
@@ -228,38 +277,36 @@
         if (!this.ctx) {
           this.ctx = new AC();
           this.master = this.ctx.createGain();
-          this.master.gain.value = 0.06;
+          this.master.gain.value = 0.09;
           this.master.connect(this.ctx.destination);
         }
         if (this.ctx.state === 'suspended') this.ctx.resume().catch(function () {});
       } catch (e) { this.ctx = null; }
     },
-    tone: function (f, at, dur, type, vol, slide) {
+    tone: function (f, at, dur, vol, slide) {
       var c = this.ctx, t0 = c.currentTime + at;
       var o = c.createOscillator(), g = c.createGain();
-      o.type = type || 'square';
+      o.type = 'sine';
       o.frequency.setValueAtTime(f, t0);
       if (slide) o.frequency.exponentialRampToValueAtTime(slide, t0 + dur);
       g.gain.setValueAtTime(0.0001, t0);
-      g.gain.exponentialRampToValueAtTime(vol || 1, t0 + 0.006);
-      g.gain.setValueAtTime(vol || 1, t0 + Math.max(0.01, dur - 0.03));
+      g.gain.exponentialRampToValueAtTime(vol || 1, t0 + 0.012);
       g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
       o.connect(g); g.connect(this.master);
-      o.start(t0); o.stop(t0 + dur + 0.02);
+      o.start(t0); o.stop(t0 + dur + 0.03);
     },
     play: function (name) {
       if (!this.enabled || this.muted || !this.ctx || this.ctx.state !== 'running') return;
       var self = this;
       try {
         switch (name) {
-          case 'open': self.tone(660, 0, 0.09); self.tone(990, 0.11, 0.13); break;
-          case 'win': [523, 659, 784, 1047].forEach(function (f, i) { self.tone(f, i * 0.075, i === 3 ? 0.22 : 0.07); }); break;
-          case 'loss': self.tone(150, 0, 0.42, 'square', 1, 70); self.tone(156, 0, 0.42, 'square', 0.6, 74); break;
-          case 'alarm': for (var i = 0; i < 6; i++) self.tone(i % 2 ? 620 : 930, i * 0.14, 0.12); break;
-          case 'info': self.tone(1320, 0, 0.06, 'square', 0.6); break;
-          case 'error': self.tone(220, 0, 0.12); self.tone(165, 0.14, 0.2); break;
-          case 'click': self.tone(1900, 0, 0.018, 'square', 0.25); break;
-          case 'boot': self.tone(440, 0, 0.05, 'square', 0.4); self.tone(880, 0.06, 0.07, 'square', 0.4); break;
+          case 'open': self.tone(660, 0, 0.12, 0.8); self.tone(880, 0.1, 0.16, 0.8); break;
+          case 'win': [587, 740, 880].forEach(function (f, i) { self.tone(f, i * 0.09, i === 2 ? 0.28 : 0.12, 0.8); }); break;
+          case 'loss': self.tone(392, 0, 0.32, 0.9, 262); break;
+          case 'alarm': for (var i = 0; i < 4; i++) self.tone(i % 2 ? 660 : 880, i * 0.18, 0.15, 0.9); break;
+          case 'info': self.tone(988, 0, 0.1, 0.5); break;
+          case 'error': self.tone(330, 0, 0.12, 0.8); self.tone(247, 0.13, 0.2, 0.8); break;
+          default: break;   /* 'click' bewusst stumm – dezente Oberfläche */
         }
       } catch (e) { /* Audio ist optional */ }
     }
@@ -269,8 +316,8 @@
   window.addEventListener('keydown', unlockAudio, true);
 
   /* ───────────────────────── Darstellung / Theme ───────────────────────── */
-  var THEMES = ['green', 'amber', 'blue'];
   var colors = null;
+  function themeOf(v) { return str(v).toLowerCase() === 'light' ? 'light' : 'dark'; }   // alte Werte (green/amber/blue) → dunkel
   function appPrefs() {
     var a = Object.assign({}, obj(S.settings.app), obj(snap().app));
     if (S.preview) Object.assign(a, S.preview);
@@ -278,44 +325,42 @@
   }
   function applyPrefs() {
     var a = appPrefs();
-    var theme = THEMES.indexOf(a.theme) >= 0 ? a.theme : 'green';
+    var theme = themeOf(a.theme);
     var root = document.documentElement;
     if (root.getAttribute('data-theme') !== theme) {
       root.setAttribute('data-theme', theme);
       colors = null;
       chartDirty = true;
+      scheduleChart();
       try { localStorage.setItem('gs-theme', theme); } catch (e) { /* egal */ }
     }
-    var crt = a.crt_effects === undefined ? true : toBool(a.crt_effects);
-    if (document.body.classList.contains('crt') !== crt) {
-      document.body.classList.toggle('crt', crt);
-      chartDirty = true;
-      try { localStorage.setItem('gs-crt', crt ? '1' : '0'); } catch (e) { /* egal */ }
-    }
     Sound.enabled = a.sounds === undefined ? true : toBool(a.sounds);
-    setText('menu-sound', Sound.enabled ? 'TÖNE AUS' : 'TÖNE AN');
-    setText('fk-sound', Sound.enabled ? 'TON: AN' : 'TON: AUS');
-    var fk = document.querySelector('#fkeys [data-act="sound"]');
-    if (fk) fk.classList.toggle('fk-on', Sound.enabled);
+    setText('menu-sound', Sound.enabled ? 'Töne ausschalten' : 'Töne einschalten');
   }
-  (function restoreTheme() {
-    try {
-      var t = localStorage.getItem('gs-theme');
-      if (THEMES.indexOf(t) >= 0) document.documentElement.setAttribute('data-theme', t);
-      if (localStorage.getItem('gs-crt') === '0') document.body.classList.remove('crt');
-    } catch (e) { /* egal */ }
-  })();
 
+  function hexRgb(h) {
+    h = str(h).trim();
+    var m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(h);
+    if (!m) { var r = /rgba?\(([^)]+)\)/.exec(h); return r ? r[1].split(',').slice(0, 3).join(',') : '128,128,128'; }
+    var x = m[1];
+    if (x.length === 3) x = x[0] + x[0] + x[1] + x[1] + x[2] + x[2];
+    return parseInt(x.slice(0, 2), 16) + ',' + parseInt(x.slice(2, 4), 16) + ',' + parseInt(x.slice(4, 6), 16);
+  }
   function getColors() {
     if (colors) return colors;
     var cs = getComputedStyle(document.documentElement);
     function v(n) { return cs.getPropertyValue(n).trim(); }
     colors = {
-      bg: v('--bg'), fg: v('--fg'), fgHi: v('--fg-hi'), fgMid: v('--fg-mid'), fgDim: v('--fg-dim'), fgFaint: v('--fg-faint'),
-      line: v('--line'), up: v('--up'), down: v('--down'), warn: v('--warn'), ink: v('--ink'),
-      fgRgb: v('--fg-rgb'), upRgb: v('--up-rgb'), downRgb: v('--down-rgb'), warnRgb: v('--warn-rgb'),
-      font: getComputedStyle(document.body).fontFamily
+      bg: v('--bg') || '#000', card: v('--card') || '#0c0c0c', fg: v('--fg') || '#f5f5f5', fg2: v('--fg-2') || '#8b8b8b',
+      fg3: v('--fg-3') || '#5c5c5c', line: v('--line') || '#1f1f1f', line2: v('--line-2') || '#2c2c2c',
+      up: v('--up') || '#16c784', down: v('--down') || '#ea3943', upInk: v('--up-ink') || '#16c784',
+      downInk: v('--down-ink') || '#ea3943', warn: v('--warn') || '#f0a93b', onAccent: v('--on-accent') || '#000',
+      font: v('--font') || 'sans-serif', mono: v('--mono') || 'monospace'
     };
+    colors.upRgb = hexRgb(colors.up);
+    colors.downRgb = hexRgb(colors.down);
+    colors.cardRgb = hexRgb(colors.card);
+    colors.fgRgb = hexRgb(colors.fg);
     return colors;
   }
 
@@ -332,22 +377,18 @@
     t._text = String(text || '');
     var now = new Date();
     t.innerHTML = '<div class="t-title"><span>' + esc(title) + '</span><span>' + pad2(now.getHours()) + ':' +
-      pad2(now.getMinutes()) + ':' + pad2(now.getSeconds()) + '</span></div><div class="t-text">' + esc(text || '') + '</div>';
+      pad2(now.getMinutes()) + '</span></div>' + (text ? '<div class="t-text">' + esc(text) + '</div>' : '');
     var gone = false;
     function close() {
       if (gone) return;
       gone = true;
       t.classList.add('out');
-      setTimeout(function () { if (t.parentNode) t.parentNode.removeChild(t); }, 230);
+      setTimeout(function () { if (t.parentNode) t.parentNode.removeChild(t); }, 160);
     }
     t.addEventListener('click', close);
     box.appendChild(t);
     while (box.children.length > 4) box.removeChild(box.firstChild);
     setTimeout(close, ms || 6500);
-  }
-  function flash() {
-    document.body.classList.add('flash');
-    setTimeout(function () { document.body.classList.remove('flash'); }, 120);
   }
 
   /* ───────────────────────── Dialoge ───────────────────────── */
@@ -355,7 +396,8 @@
   function topModal() { return modals.length ? modals[modals.length - 1] : null; }
   function findModal(name) { for (var i = 0; i < modals.length; i++) if (modals[i].name === name) return modals[i]; return null; }
 
-  /* opts: name, cls, title, body (Node|String), actions: [{label, cls, value, onClick}], onKey, onCancel */
+  /* opts: name, cls, title, body (Node|String) oder bodyEl (fertiger Container), actions: [{label, cls, value, onClick, focus}],
+     extra (Node unter dem Inhalt), onKey, onCancel, onClose, closeOnBg */
   function openModal(opts) {
     closeMenu();
     var bg = mk('div', 'modal-bg');
@@ -364,25 +406,29 @@
     m.setAttribute('aria-modal', 'true');
     var head = mk('div', 'modal-title');
     head.appendChild(mk('span', '', esc(opts.title || '')));
-    var x = mk('button', 'x', 'ESC ×');
+    var x = mk('button', 'icon-btn x', icon('x'));
     x.type = 'button';
     x.title = 'Schließen (Esc)';
+    x.setAttribute('aria-label', 'Schließen');
     head.appendChild(x);
+    m.setAttribute('aria-label', opts.title || 'Dialog');
     m.appendChild(head);
-    var body = mk('div', 'modal-body');
-    if (typeof opts.body === 'string') body.innerHTML = opts.body; else if (opts.body) body.appendChild(opts.body);
-    if (opts.bodyCls) body.className += ' ' + opts.bodyCls;
+    var body;
+    if (opts.bodyEl) {
+      body = opts.bodyEl;
+      body.classList.add('modal-body');
+    } else {
+      body = mk('div', 'modal-body');
+      if (typeof opts.body === 'string') body.innerHTML = opts.body; else if (opts.body) body.appendChild(opts.body);
+    }
     m.appendChild(body);
     if (opts.extra) m.appendChild(opts.extra);
-    var acts = null;
-    if (opts.actionsNode) {
-      m.appendChild(opts.actionsNode);
-    } else if (opts.actions && opts.actions.length) {
-      acts = mk('div', 'modal-actions');
+    if (opts.actions && opts.actions.length) {
+      var acts = mk('div', 'modal-actions');
       opts.actions.forEach(function (a) {
-        var b = mk('button', 'btn ' + (a.cls || ''), a.label);
+        var b = mk('button', 'btn ' + (a.cls || ''), esc(a.label));
         b.type = 'button';
-        b.addEventListener('click', function () { Sound.play('click'); if (a.onClick) a.onClick(api); else api.close(a.value); });
+        b.addEventListener('click', function () { if (a.onClick) a.onClick(api); else api.close(a.value); });
         a.el = b;
         acts.appendChild(b);
       });
@@ -415,7 +461,7 @@
     return api;
   }
   function trapTab(e, m) {
-    var f = Array.prototype.filter.call(m.el.querySelectorAll('button, input, select, textarea, [tabindex]:not([tabindex="-1"])'),
+    var f = Array.prototype.filter.call(m.el.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])'),
       function (n) { return !n.disabled && n.offsetParent !== null; });
     if (!f.length) return;
     var first = f[0], last = f[f.length - 1];
@@ -423,17 +469,17 @@
     else if (!e.shiftKey && (document.activeElement === last || !m.el.contains(document.activeElement))) { e.preventDefault(); first.focus(); }
   }
 
-  /* Bestätigungsdialog im Retro-Stil → Promise<boolean> */
+  /* Bestätigungsdialog → Promise<boolean>. Tasten: J/Y = ja, N = nein, Esc = abbrechen */
   function confirmBox(o) {
     return new Promise(function (resolve) {
       var done = false;
       function fin(v) { if (!done) { done = true; resolve(!!v); } }
       openModal({
-        name: 'confirm', cls: 'confirm ' + (o.kind || ''), title: o.title || 'BESTÄTIGUNG',
-        body: '<div class="confirm-icon">' + esc(o.icon || '?') + '</div><div class="confirm-text">' + o.html + '</div>',
+        name: 'confirm', cls: 'confirm ' + (o.kind || ''), title: o.title || 'Bestätigen',
+        body: '<div class="confirm-head"><div class="confirm-icon">' + icon(o.icon || 'info') + '</div><div class="confirm-text">' + o.html + '</div></div>',
         actions: [
-          { label: o.cancelLabel || '<u>N</u>EIN, ABBRECHEN', value: false, focus: !!o.focusCancel },
-          { label: o.okLabel || '<u>J</u>A, AUSFÜHREN', value: true, cls: 'primary ' + (o.okCls || ''), focus: !o.focusCancel }
+          { label: o.cancelLabel || 'Abbrechen', value: false, focus: !!o.focusCancel },
+          { label: o.okLabel || 'Ja, ausführen', value: true, cls: o.okCls || 'primary', focus: !o.focusCancel }
         ],
         onKey: function (e, m) {
           var k = e.key.toLowerCase();
@@ -503,10 +549,10 @@
     renderControls();
     try {
       var r = await post(path, body);
-      if (r.message && !quietOk) toast(okTitle || 'OK', r.message, 'up', 4500);
+      if (r.message && !quietOk) toast(okTitle || 'Erledigt', r.message, 'up', 4500);
       return r;
     } catch (e) {
-      toast('FEHLER', e.message, 'down', 9000);
+      toast('Fehler', e.message, 'down', 9000);
       Sound.play('error');
       return null;
     } finally {
@@ -520,92 +566,130 @@
     setup: openSetup,
     csv: exportCsv,
     sound: toggleSound,
-    start: function () { return run('start', '/api/bot/start', {}, 'START'); },
+    start: function () { return run('start', '/api/bot/start', {}, 'Start'); },
     pause: function () {
       var p = isPaused();
-      return run('pause', '/api/bot/pause', { paused: !p }, p ? 'WEITER' : 'PAUSE');
+      return run('pause', '/api/bot/pause', { paused: !p }, p ? 'Weiter' : 'Pause');
     },
     stop: async function () {
       var n = botPositions().length;
       if (n) {
-        var closeOnExit = toBool(obj(S.settings.env).CLOSE_ON_EXIT);
+        var closeOnExit = toBool(env().CLOSE_ON_EXIT);
         var ok = await confirmBox({
-          title: 'BOT STOPPEN', icon: '■', kind: 'warn',
-          html: '<p>Bot wirklich stoppen?</p><p class="dim">' + n + ' offene Position(en). ' +
+          title: 'Bot stoppen', icon: 'stop', kind: 'warn',
+          html: '<p><b>Bot wirklich stoppen?</b></p><p class="dim">' + n + ' offene Position' + (n === 1 ? '' : 'en') + '. ' +
             (closeOnExit ? 'Laut Einstellung „Beim Stoppen schließen“ werden sie dabei geschlossen.'
               : 'Sie bleiben offen und sind durch Stop-Loss und Take-Profit beim Broker geschützt.') + '</p>',
-          okLabel: '<u>J</u>A, STOPPEN'
+          okLabel: 'Ja, stoppen'
         });
         if (!ok) return;
       }
-      return run('stop', '/api/bot/stop', {}, 'STOP');
+      return run('stop', '/api/bot/stop', {}, 'Stop');
     },
     buy: function () { return manualTrade('BUY'); },
     sell: function () { return manualTrade('SELL'); },
     panic: async function () {
       var n = botPositions().length;
       var ok = await confirmBox({
-        title: '!!! PANIK !!!', icon: '!', kind: 'danger', okCls: 'danger', focusCancel: true,
-        html: '<p><b>Bot sofort pausieren und ' + (n ? 'alle ' + n + ' Bot-Position(en)' : 'alle Bot-Positionen') +
-          ' zum Marktpreis schließen?</b></p><p class="dim">Danach eröffnet der Bot keine neuen Trades, bis du WEITER (F6) drückst.</p>',
-        okLabel: '<u>J</u>A, ALLES SCHLIESSEN'
+        title: 'Panik – alles schließen', icon: 'alert', kind: 'danger', okCls: 'danger', focusCancel: true,
+        html: '<p><b>Bot sofort pausieren und ' + (n ? (n === 1 ? 'die offene Bot-Position' : 'alle ' + n + ' Bot-Positionen') : 'alle Bot-Positionen') +
+          ' zum Marktpreis schließen?</b></p><p class="dim">Danach eröffnet der Bot keine neuen Trades, bis du „Weiter“ drückst.</p>',
+        okLabel: 'Ja, alles schließen'
       });
       if (!ok) return;
       Sound.play('alarm');
-      return run('panic', '/api/bot/panic', {}, 'PANIK');
+      return run('panic', '/api/bot/panic', {}, 'Panik');
     },
     quit: doQuit
   };
 
-  /* Warum eine Taste gerade nichts tut (F-Taste / ⌥-Kürzel bei gesperrter Aktion) */
+  /* Warum eine Taste gerade nichts tut (Tastenkürzel bei gesperrter Aktion) */
   function whyNot(act) {
     var s = snap(), st = s.status;
     if (!S.connected) return 'Keine Verbindung zum Bot-Server – bitte kurz warten.';
     if (S.busy[act] || ((act === 'buy' || act === 'sell') && S.busy.trade)) return 'Wird gerade ausgeführt …';
-    var name = { start: 'START', stop: 'STOP', pause: 'PAUSE', buy: 'KAUF', sell: 'VERKAUF', panic: 'PANIK' }[act] || 'Diese Aktion';
-    if (act === 'start') return st === 'STARTING' ? 'Bot startet bereits …' : 'Bot läuft bereits (F7 = Stop).';
-    if (act === 'stop') return 'Bot läuft nicht – STOP ist nicht nötig.';
+    var name = { start: 'Start', stop: 'Stop', pause: 'Pause', buy: 'Kaufen', sell: 'Verkaufen', panic: 'Panik' }[act] || 'Diese Aktion';
+    if (act === 'start') return st === 'STARTING' ? 'Der Bot startet bereits …' : 'Der Bot läuft bereits.';
+    if (act === 'stop') return 'Der Bot läuft nicht – Stop ist nicht nötig.';
     if (st === 'HALTED' && (act === 'buy' || act === 'sell' || act === 'pause'))
-      return name + ' nicht möglich – Handel ist angehalten' + (s.halted_reason ? ': ' + s.halted_reason : '') + '.';
+      return name + ' ist nicht möglich – der Handel ist angehalten' + (s.halted_reason ? ': ' + s.halted_reason : '') + '.';
     if (act === 'pause' || act === 'buy' || act === 'sell') {
-      if (st !== 'RUNNING' && st !== 'PAUSED') return name + ' nicht möglich – Bot läuft nicht (F5 = Start).';
-      return name + ' nicht möglich – noch kein aktueller Kurs.';
+      if (st !== 'RUNNING' && st !== 'PAUSED') return name + ' ist nicht möglich – der Bot läuft nicht.';
+      return name + ' ist nicht möglich – noch kein aktueller Kurs.';
     }
-    if (act === 'panic') return 'PANIK nicht nötig – Bot läuft nicht und es sind keine Bot-Positionen offen.';
+    if (act === 'panic') return 'Panik ist nicht nötig – der Bot läuft nicht und es sind keine Bot-Positionen offen.';
     return 'Gerade nicht verfügbar.';
   }
 
   function trigger(act) {
     var c = caps();
-    if (c[act] === false) { Sound.play('error'); toast('NICHT MÖGLICH', whyNot(act), 'warn', 4500); return; }
+    if (c[act] === false) { Sound.play('error'); toast('Nicht möglich', whyNot(act), 'warn', 4500); return; }
     var fn = ACTIONS[act];
     if (!fn) return;
-    Sound.play('click');
-    Promise.resolve(fn()).catch(function (e) { toast('FEHLER', e && e.message ? e.message : String(e), 'down'); });
+    Promise.resolve(fn()).catch(function (e) { toast('Fehler', e && e.message ? e.message : String(e), 'down'); });
+  }
+
+  function lotModeOf(v) {
+    v = str(v).toLowerCase();
+    return v === 'fix' || v === 'fixed' ? 'fix' : v === 'max' ? 'max' : v === 'risk' ? 'risk' : '';
+  }
+  function riskPct() {
+    var g = objOrNull(snap().guard);
+    var p = g ? toNum(g.risk_pct) : null;
+    if (p === null) p = toNum(env().RISK_PER_TRADE_PCT);
+    return p;
+  }
+  function trendText(t) {
+    t = str(t).toUpperCase();
+    return t === 'UP' ? 'aufwärts' : t === 'DOWN' ? 'abwärts' : t === 'FLAT' ? 'seitwärts' : '';
   }
 
   async function manualTrade(side) {
     var s = snap(), tk = s.tick || {}, d = digits();
     var buy = side === 'BUY';
     var px = buy ? tk.ask : tk.bid;
+    var g = objOrNull(s.guard), n = objOrNull(s.news);
+    var lm = lotModeOf((g && g.lot_mode) || s.lot_mode || env().lot_mode);
     var vol = toNum(s.volume);
-    var lotTxt = vol !== null ? fmt(vol, 2) + ' Lot' + (s.lot_mode === 'max' ? ' (Max. Margin)' : '') : 'automatische Lot-Größe';
+    var size;
+    if (lm === 'risk') {
+      var rp = riskPct(), re = g ? toNum(g.risk_eur) : null;
+      size = 'automatisch – Risiko ' + (rp !== null ? fmt(rp, 1) + ' %' : 'pro Trade') + (re !== null ? ' (≈ ' + fmt(re, 2) + curSfx() + ')' : '');
+    } else if (vol !== null) size = fmt(vol, 2) + ' Lot' + (lm === 'max' ? ' (maximale Margin)' : lm === 'fix' ? ' (fest)' : '');
+    else size = 'automatische Größe';
+    var warn = '';
+    if (n && n.enabled !== false && n.level === 'STOPP') {
+      warn += '<div class="callout down"><b>News-Stopp aktiv:</b> ' + esc(n.reason || 'wichtige Nachrichten') +
+        '<br>Der Bot selbst eröffnet gerade keine Trades. Manuell ist es möglich, aber riskant.</div>';
+    } else if (n && n.enabled !== false && n.level === 'VORSICHT') {
+      var b = toNum(n.bias);
+      var against = b !== null && Math.abs(b) >= 0.5 && ((buy && b < 0) || (!buy && b > 0));
+      warn += '<div class="callout warn"><b>News: Vorsicht.</b> ' + esc(n.reason || '') +
+        (against ? '<br>Die Nachrichtenlage spricht eher gegen einen ' + (buy ? 'Kauf' : 'Verkauf') + ' (' + esc(n.bias_text || 'Gold-Tendenz') + ').' : '') + '</div>';
+    }
+    if (g && g.trend) {
+      var t15 = str(g.trend.m15).toUpperCase();
+      if ((buy && t15 === 'DOWN') || (!buy && t15 === 'UP'))
+        warn += '<div class="callout warn">Der M15-Trend zeigt ' + trendText(t15) + ' – ein ' + (buy ? 'Kauf' : 'Verkauf') + ' läuft gegen den Trend.</div>';
+    }
+    if (lm === 'max') warn += '<div class="callout down">Positionsgröße „Maximale Margin“ ist <b>sehr riskant</b> – ein Stop-Loss kann einen großen Teil des Kontos kosten.</div>';
     var ok = await confirmBox({
-      title: buy ? 'MANUELLER KAUF' : 'MANUELLER VERKAUF',
-      icon: buy ? '▲' : '▼', kind: buy ? 'buy' : 'sell danger', okCls: buy ? 'buy' : 'danger',
-      html: '<p><b>' + (buy ? 'KAUFEN (Long)' : 'VERKAUFEN (Short)') + ' ' + esc(fmtSymbol(s.symbol)) + '?</b></p>' +
-        '<table><tr><td>MENGE</td><td>' + esc(lotTxt) + '</td></tr>' +
-        '<tr><td>' + (buy ? 'ASK' : 'BID') + ' CA.</td><td>' + esc(fmt(px, d)) + '</td></tr>' +
-        '<tr><td>SCHUTZ</td><td>Stop-Loss &amp; Take-Profit setzt der Bot automatisch</td></tr></table>' +
+      title: buy ? 'Manuell kaufen' : 'Manuell verkaufen',
+      icon: buy ? 'up' : 'down', kind: buy ? 'buy' : 'sell', okCls: buy ? 'buy' : 'sell',
+      focusCancel: !!(n && n.level === 'STOPP'),
+      html: '<p><b>' + esc(fmtSymbol(s.symbol)) + ' jetzt ' + (buy ? 'kaufen (Long)' : 'verkaufen (Short)') + '?</b></p>' +
+        '<table><tr><td>' + (buy ? 'Kaufkurs (Ask)' : 'Verkaufskurs (Bid)') + '</td><td class="num">ca. ' + esc(fmt(px, d)) + '</td></tr>' +
+        '<tr><td>Positionsgröße</td><td>' + esc(size) + '</td></tr>' +
+        '<tr><td>Schutz</td><td>Stop-Loss &amp; Take-Profit setzt der Bot</td></tr></table>' + warn +
         '<p class="dim">Der Trade wird sofort zum Marktpreis ausgeführt.</p>',
-      okLabel: '<u>J</u>A, ' + (buy ? 'KAUFEN' : 'VERKAUFEN')
+      okLabel: buy ? 'Kaufen' : 'Verkaufen'
     });
     if (!ok) return;
-    /* Bei bestehender Live-Verbindung meldet das Ereignis „POSITION ERÖFFNET“ (mit SL/TP) den Trade –
+    /* Bei Live-Verbindung meldet das Ereignis „Position eröffnet“ (mit SL/TP) den Trade –
        die Server-Antwort nicht zusätzlich als zweite, fast gleiche Meldung anzeigen. */
     var viaEvent = !!S.connected;
-    var r = await run('trade', '/api/trade', { side: side }, buy ? 'KAUF' : 'VERKAUF', viaEvent);
-    if (r && !r.message && !viaEvent) toast(buy ? 'KAUF' : 'VERKAUF', 'Order gesendet.', 'up');
+    var r = await run('trade', '/api/trade', { side: side }, buy ? 'Kauf' : 'Verkauf', viaEvent);
+    if (r && !r.message && !viaEvent) toast(buy ? 'Kauf' : 'Verkauf', 'Order gesendet.', 'up');
   }
 
   function exportCsv() {
@@ -618,7 +702,7 @@
     a.click();
     setTimeout(function () { a.remove(); }, 100);
     var n = arr(snap().closed).length;
-    toast('CSV-EXPORT', n ? 'Trade-Liste wird gespeichert – zu finden im Ordner „Downloads“.'
+    toast('CSV-Export', n ? 'Die Trade-Liste wird gespeichert – zu finden im Ordner „Downloads“.'
       : 'Noch keine abgeschlossenen Trades – die Datei enthält nur die Kopfzeile.', '', 5500);
   }
 
@@ -629,27 +713,27 @@
     S.settings.app = Object.assign({}, S.settings.app, { sounds: on });
     if (S.snap && S.snap.app) S.snap.app.sounds = on;
     applyPrefs();
-    if (on) { Sound.unlock(); Sound.play('open'); }
+    if (on) { Sound.unlock(); Sound.play('info'); }
     try {
       await post('/api/settings', { app: { sounds: on } });
-      toast('TÖNE', on ? 'Retro-Töne sind an.' : 'Töne sind aus.', '', 3000);
+      toast('Töne', on ? 'Töne sind an.' : 'Töne sind aus.', '', 3000);
     } catch (e) {
-      toast('FEHLER', 'Konnte Einstellung nicht speichern: ' + e.message, 'down');
+      toast('Fehler', 'Einstellung konnte nicht gespeichert werden: ' + e.message, 'down');
     }
   }
 
   async function doQuit() {
-    var closeOnExit = toBool(obj(S.settings.env).CLOSE_ON_EXIT);
+    var closeOnExit = toBool(env().CLOSE_ON_EXIT);
     var lidOn = obj(snap().app).lid_mode === true;
     var ok = await confirmBox({
-      title: 'APP BEENDEN', icon: '■', kind: 'danger', okCls: 'danger', focusCancel: true,
+      title: 'App beenden', icon: 'stop', kind: 'danger', okCls: 'danger', focusCancel: true,
       html: '<p><b>Gold Scalper wirklich beenden?</b></p><p class="dim">Der Bot wird gestoppt und handelt nicht mehr. ' +
         (closeOnExit ? 'Offene Positionen werden laut Einstellung geschlossen.'
           : 'Offene Positionen bleiben durch Stop-Loss und Take-Profit beim Broker geschützt.') +
         '<br>Neu starten: „Gold Scalper“ auf dem Schreibtisch doppelklicken.</p>' +
-        (lidOn ? '<p class="warn">⚠ Achtung: Der <b>Deckel-Modus bleibt aktiv</b> – der Mac schläft beim Zuklappen ' +
-          'NICHT ein (Hitze, Akku!). Vorher ausschalten: F2 → App &amp; Mac.</p>' : ''),
-      okLabel: '<u>J</u>A, BEENDEN'
+        (lidOn ? '<div class="callout warn"><b>Der Deckel-Modus bleibt aktiv</b> – der Mac schläft beim Zuklappen nicht ein (Wärme, Akku!). ' +
+          'Vorher ausschalten: Einstellungen → App &amp; Mac.</div>' : ''),
+      okLabel: 'Beenden'
     });
     if (!ok) return;
     S.quitting = true;
@@ -661,6 +745,27 @@
     setTimeout(function () { try { window.close(); } catch (e) { /* egal */ } }, 1500);
   }
 
+  /* Einmaliger Hinweis (z. B. Sicherheits-Update) → „Verstanden“ */
+  function noticeText() {
+    var n = snap().notice;
+    if (n && typeof n === 'object') n = n.text || n.message || '';
+    return typeof n === 'string' ? n.trim() : '';
+  }
+  async function ackNotice() {
+    var t = noticeText();
+    if (!t) return;
+    S.noticeAcked = t;
+    renderNotice();
+    try {
+      await post('/api/notice/ack', {});
+    } catch (e) {
+      S.noticeAcked = '';
+      renderNotice();
+      toast('Fehler', 'Hinweis konnte nicht bestätigt werden: ' + e.message, 'down');
+    }
+  }
+  $('notice-ack').addEventListener('click', function () { ackNotice(); });
+
   /* ───────────────────────── Menü ───────────────────────── */
   function closeMenu() {
     var m = $('menu');
@@ -671,7 +776,6 @@
     var m = $('menu');
     m.hidden = !m.hidden;
     this.setAttribute('aria-expanded', m.hidden ? 'false' : 'true');
-    Sound.play('click');
     if (!m.hidden) { var b = m.querySelector('button'); if (b) b.focus(); }
   });
   document.addEventListener('click', function (e) {
@@ -683,11 +787,20 @@
       trigger(b.getAttribute('data-act'));
     }
   });
+  $('n-events').addEventListener('click', function (e) {
+    var b = e.target.closest ? e.target.closest('[data-ev-more]') : null;
+    if (!b) return;
+    S.evAll = !S.evAll;
+    renderNews();
+  });
+  $('h-news').addEventListener('click', function () {
+    var p = $('p-news');
+    if (p && p.scrollIntoView) p.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  });
 
   /* ───────────────────────── Tastatur ───────────────────────── */
   var FKEYS = { 1: 'help', 2: 'setup', 3: 'csv', 4: 'sound', 5: 'start', 6: 'pause', 7: 'stop', 8: 'buy', 9: 'sell', 10: 'panic', 12: 'quit' };
   document.addEventListener('keydown', function (e) {
-    if (document.body.classList.contains('booting')) { skipBoot(); }
     var m = topModal();
     if (m) {
       if (e.key === 'Escape') { e.preventDefault(); m.cancel(); return; }
@@ -698,7 +811,7 @@
       return;
     }
     var menu = $('menu');
-    if (e.key === 'Escape' && menu && !menu.hidden) { closeMenu(); return; }
+    if (e.key === 'Escape' && menu && !menu.hidden) { closeMenu(); $('menu-btn').focus(); return; }
     var f = null;
     var fm = /^F(\d{1,2})$/.exec(e.key);
     if (fm) f = +fm[1];
@@ -722,21 +835,27 @@
     var wrap = mk('div');
     wrap.appendChild(body);
     openModal({
-      name: 'help', cls: 'help-modal', title: 'HILFE · GOLD SCALPER', body: wrap,
-      actions: [{ label: 'OK, VERSTANDEN', cls: 'primary', focus: true }]
+      name: 'help', cls: 'help-modal', title: 'Hilfe', body: wrap,
+      actions: [{ label: 'Verstanden', cls: 'primary', focus: true }]
     });
   }
 
-  /* ───────────────────────── Setup (dynamisch aus SCHEMA) ───────────────────────── */
+  /* ───────────────────────── Einstellungen (dynamisch aus SCHEMA) ───────────────────────── */
   function normSettings(s) {
     s = obj(s);
     if (!s.env && !s.app) return { env: clone(s) || {}, app: {}, flat: true };
     return { env: clone(obj(s.env)), app: clone(obj(s.app)) };
   }
   function fieldScope(f) { return f.scope === 'app' ? 'app' : 'env'; }
+  /* „Prozent“ = Wert wird als Anteil (0–1) gespeichert und ×100 angezeigt. Felder, deren Wert
+     schon in Prozent vorliegt (z. B. RISK_PER_TRADE_PCT 0,1–5), haben max > 1 → keine Umrechnung. */
   function isPercent(f) {
-    return !!(f.percent || f.as_percent || f.display === 'percent' || f.format === 'percent' ||
-      (f.unit === '%' && (toNum(f.max) === null || toNum(f.max) <= 1)));
+    var flag = !!(f.percent || f.as_percent || f.display === 'percent' || f.format === 'percent' || f.unit === '%');
+    if (!flag) return false;
+    var mx = toNum(f.max);
+    if (mx !== null) return mx <= 1;
+    var mn = toNum(f.min), df = toNum(f.default);
+    return !(df !== null && Math.abs(df) > 1) && !(mn !== null && mn > 1);
   }
   function isNullable(f) {
     return !!(f.nullable || f.allow_empty || f.allow_null || f.allow_none || f.optional || f.auto || f.auto_label || f.null_label ||
@@ -744,8 +863,8 @@
   }
   function optList(f) {
     return arr(f.options).map(function (o) {
-      if (o && typeof o === 'object') return { value: String(o.value), label: o.label != null ? String(o.label) : String(o.value) };
-      return { value: String(o), label: String(o) };
+      if (o && typeof o === 'object') return { value: String(o.value), label: o.label != null ? String(o.label) : String(o.value), help: o.help || o.hint || '' };
+      return { value: String(o), label: String(o), help: '' };
     });
   }
   function normVal(f, v) {
@@ -775,9 +894,14 @@
     else if (Object.prototype.hasOwnProperty.call(obj(st.env), f.key)) v = st.env[f.key];
     else if (Object.prototype.hasOwnProperty.call(obj(st.app), f.key)) v = st.app[f.key];
     else v = f.default;
-    if (f.type === 'number' && v === '' ) v = null;
+    if (f.type === 'number' && v === '') v = null;
     var nv = normVal(f, v);
-    if (f.type === 'select' && nv === '' && optList(f).length) nv = normVal(f, f.default != null ? f.default : optList(f)[0].value);
+    if (f.type === 'select' && optList(f).length && !optList(f).some(function (o) { return o.value === nv; })) {
+      /* unbekannter Altwert (z. B. Farbschema „green“) → Standard bzw. erste Option */
+      var dv = normVal(f, f.default != null ? f.default : optList(f)[0].value);
+      if (f.key === 'theme') dv = themeOf(nv) === 'light' ? 'light' : (optList(f).some(function (o) { return o.value === 'dark'; }) ? 'dark' : dv);
+      nv = optList(f).some(function (o) { return o.value === dv; }) ? dv : optList(f)[0].value;
+    }
     return nv;
   }
   function stepDecimals(step) {
@@ -795,21 +919,22 @@
     function go(schema, settings) {
       if (built) return;
       built = true;
-      if (!arr(schema).length) { toast('SETUP', 'Keine Einstellungen verfügbar.', 'warn'); return; }
+      if (!arr(schema).length) { toast('Einstellungen', 'Keine Einstellungen verfügbar.', 'warn'); return; }
       buildSetup(arr(schema), settings);
     }
     getJSON('/api/settings').then(function (r) {
       if (r && arr(r.schema).length) S.schema = r.schema;
       if (r && r.settings) S.settings = normSettings(r.settings);
+      if (r && arr(r.groups).length) S.groups = r.groups.map(String);
       go(S.schema, S.settings);
     }).catch(function () {
       if (S.schema.length) go(S.schema, S.settings);
-      else toast('FEHLER', 'Einstellungen konnten nicht geladen werden.', 'down');
+      else toast('Fehler', 'Einstellungen konnten nicht geladen werden.', 'down');
     });
   }
 
   function buildSetup(schema, settings) {
-    var fields = schema.filter(function (f) { return f && f.key; }).map(function (f) {
+    var fields = schema.filter(function (f) { return f && f.key && HIDDEN_FIELDS.indexOf(f.key) < 0; }).map(function (f) {
       var n = Object.assign({}, f);
       n.type = ['bool', 'number', 'select', 'multi', 'text'].indexOf(f.type) >= 0 ? f.type : 'text';
       n.group = f.group || 'Allgemein';
@@ -821,79 +946,82 @@
       if (!byGroup[f.group]) { byGroup[f.group] = []; groups.push(f.group); }
       byGroup[f.group].push(f);
     });
+    if (S.groups.length) {
+      groups.sort(function (a, b) {
+        var ia = S.groups.indexOf(a), ib = S.groups.indexOf(b);
+        if (ia < 0) ia = 999 + groups.indexOf(a);
+        if (ib < 0) ib = 999 + groups.indexOf(b);
+        return ia - ib;
+      });
+    }
     var orig = {}, val = {}, ctl = {}, lastNum = {};
     fields.forEach(function (f) { orig[f.key] = readVal(f, settings); val[f.key] = clone(orig[f.key]); });
 
     var body = mk('div', 'setup-body');
     var nav = mk('nav', 'setup-nav');
+    nav.setAttribute('aria-label', 'Bereiche');
     var list = mk('div', 'setup-fields');
     body.appendChild(nav);
     body.appendChild(list);
-    var navBtns = [];
-    var sections = [];
+    var navBtns = [], sections = [], active = 0;
     groups.forEach(function (g, gi) {
-      var b = mk('button', gi === 0 ? 'active' : '', esc(g.toUpperCase()));
+      var b = mk('button', gi === 0 ? 'active' : '', '<span>' + esc(g) + '</span><i class="mark"></i>');
       b.type = 'button';
-      b.addEventListener('click', function () {
-        sections[gi].scrollIntoView({ behavior: 'smooth', block: 'start' });
-        setActive(gi);
-        Sound.play('click');
-      });
+      b.addEventListener('click', function () { setActive(gi); });
       nav.appendChild(b);
       navBtns.push(b);
       var sec = mk('section', 'sgroup');
-      sec.appendChild(mk('h4', '', '═══ ' + esc(g.toUpperCase()) + ' ═══'));
+      sec.appendChild(mk('h3', '', esc(g)));
       byGroup[g].forEach(function (f) { sec.appendChild(fieldRow(f)); });
+      sec.hidden = gi !== 0;
       list.appendChild(sec);
       sections.push(sec);
     });
-    nav.appendChild(mk('div', 'nav-hint', 'Änderungen an Theme, Röhren-Effekten und Tönen siehst du sofort.<br><br>* = geändert'));
-    function setActive(i) { navBtns.forEach(function (b, j) { b.classList.toggle('active', i === j); }); }
-    list.addEventListener('scroll', function () {
-      var top = list.getBoundingClientRect().top + 30, idx = 0;
-      sections.forEach(function (s, i) { if (s.getBoundingClientRect().top <= top) idx = i; });
-      if (list.scrollTop + list.clientHeight >= list.scrollHeight - 4) idx = sections.length - 1;
-      setActive(idx);
-    });
+    nav.appendChild(mk('div', 'nav-hint', 'Farbschema und Töne siehst bzw. hörst du sofort als Vorschau. Gespeichert wird erst mit „Speichern“.'));
+    function setActive(i) {
+      active = i;
+      navBtns.forEach(function (b, j) { b.classList.toggle('active', i === j); });
+      sections.forEach(function (s, j) { s.hidden = i !== j; });
+      list.scrollTop = 0;
+    }
 
+    var foot = mk('div', 'setup-foot');
     var msg = mk('div', 'setup-msg');
     var actions = mk('div', 'modal-actions');
-    var left = mk('div', 'left', '⏎ Speichern mit Strg/⌘+Enter · ESC verwirft');
+    var left = mk('div', 'left', '⌘ + Enter speichert · Esc verwirft');
     var right = mk('div', 'right');
-    var bCancel = mk('button', 'btn', 'ABBRECHEN');
-    var bSave = mk('button', 'btn primary', 'SPEICHERN');
+    var bCancel = mk('button', 'btn', 'Abbrechen');
+    var bSave = mk('button', 'btn primary', 'Speichern');
     bCancel.type = bSave.type = 'button';
     right.appendChild(bCancel);
     right.appendChild(bSave);
     actions.appendChild(left);
     actions.appendChild(right);
-    var extra = mk('div');
-    extra.appendChild(msg);
-    extra.appendChild(actions);
+    foot.appendChild(msg);
+    foot.appendChild(actions);
 
     var modal = openModal({
-      name: 'setup', cls: 'setup', title: 'SETUP · EINSTELLUNGEN', body: body, bodyCls: 'no-pad', extra: extra,
+      name: 'setup', cls: 'setup', title: 'Einstellungen', bodyEl: body, extra: foot,
       closeOnBg: false,
       onCancel: function (m) { S.preview = null; applyPrefs(); m.close(false); },
       onKey: function (e) {
         if ((e.ctrlKey || e.metaKey) && (e.key === 'Enter' || e.key.toLowerCase() === 's')) { e.preventDefault(); save(); }
       }
     });
-    bCancel.addEventListener('click', function () { Sound.play('click'); modal.cancel(); });
-    bSave.addEventListener('click', function () { Sound.play('click'); save(); });
+    bCancel.addEventListener('click', function () { modal.cancel(); });
+    bSave.addEventListener('click', function () { save(); });
     refreshAll();
-    var first = list.querySelector('button, input');
-    if (first) setTimeout(function () { try { first.focus({ preventScroll: true }); } catch (e) { /* egal */ } }, 30);
+    setTimeout(function () { try { navBtns[0].focus({ preventScroll: true }); } catch (e) { /* egal */ } }, 30);
 
     /* ---- Felder ---- */
     function fieldRow(f) {
       var row = mk('div', 'sfield');
       row.dataset.key = f.key;
-      var lab = mk('div', 'sf-label', '<span class="sf-name">' + esc(f.label) + '</span><span class="sf-key">' + esc(f.key) + '</span>');
+      var lab = mk('div', 'sf-label', '<span class="sf-name">' + esc(f.label) + '</span><span class="sf-changed">geändert</span>');
+      lab.title = f.key;
       var c = mk('div', 'sf-ctrl');
       row.appendChild(lab);
       row.appendChild(c);
-      var help = f.help ? mk('div', 'sf-help', esc(f.help)) : null;
       var err = mk('div', 'sf-err');
       err.hidden = true;
       var item = { f: f, row: row, err: err, refresh: function () {} };
@@ -903,71 +1031,74 @@
       else if (f.type === 'select') buildSelect(f, c, item);
       else if (f.type === 'multi') buildMulti(f, c, item);
       else buildText(f, c, item);
-      if (help) row.appendChild(help);
-      if (f.key === 'lid_mode') row.appendChild(lidWarning(f));
-      else if (f.warning) row.appendChild(mk('div', 'sf-warn', '⚠ ' + esc(f.warning)));
+      if (f.help) row.appendChild(mk('div', 'sf-help', esc(f.help)));
       if (f.key === 'autostart_login') row.appendChild(mk('div', 'sf-help', 'Startet den Bot-Server unsichtbar bei jeder Anmeldung am Mac – die Oberfläche öffnest du dann über das Symbol auf dem Schreibtisch.'));
+      if (f.key === 'lid_mode') row.appendChild(lidWarning(f));
+      else if (f.warning) row.appendChild(mk('div', 'sf-warn' + (/riskant|gefähr|verlust/i.test(f.warning) ? ' down' : ''), esc(f.warning)));
       row.appendChild(err);
       return row;
     }
     function lidWarning(f) {
       var a = obj(snap().app);
-      var status = a.lid_mode === true ? '<b>AKTIV</b>' : a.lid_mode === false ? 'AUS' : 'unbekannt';
-      var w = mk('div', 'sf-warn',
-        '⚠ <b>ACHTUNG:</b> ' + (f.warning ? esc(f.warning) + ' ' : '') +
+      var status = a.lid_mode === true ? '<b>aktiv</b>' : a.lid_mode === false ? 'aus' : 'unbekannt';
+      return mk('div', 'sf-warn',
+        '<b>Achtung:</b> ' + (f.warning ? esc(f.warning) + ' ' : '') +
         'Beim Einschalten fragt macOS nach deinem <b>Admin-Passwort</b>. Zugeklappt nur mit ' +
         '<b>Netzteil</b> und auf einer harten, freien Unterlage betreiben – das MacBook kann warm werden. ' +
         'Nicht in Taschen oder unter Decken! Aktueller Status: ' + status +
         (a.is_macos === false ? '<br>Hinweis: Diese Funktion gibt es nur auf dem Mac.' : ''));
-      return w;
     }
     function changed(key) {
       var item = ctl[key];
       item.row.classList.toggle('dirty', !same(val[key], orig[key]));
       var f = item.f;
-      if (fieldScope(f) === 'app' && (key === 'theme' || key === 'crt_effects' || key === 'sounds')) {
+      if (fieldScope(f) === 'app' && (key === 'theme' || key === 'sounds')) {
         S.preview = Object.assign({}, S.preview || {});
         S.preview[key] = val[key];
         applyPrefs();
-        if (key === 'sounds' && val[key]) { Sound.unlock(); Sound.play('open'); }
+        if (key === 'sounds' && val[key]) { Sound.unlock(); Sound.play('info'); }
       }
+      if (key === 'CAUTION_LEVEL') fields.forEach(function (x) { if (x.type === 'number') ctl[x.key].refresh(); });
       validateField(key);
       refreshDeps();
       updateNote();
-    }
-    function chkHTML(on, label) {
-      return '<span class="box">' + (on ? '[■]' : '[ ]') + '</span><span class="state">' + esc(label) + '</span>';
+      updateMarks();
     }
     function buildBool(f, c, item) {
-      var b = mk('button', 'chk');
+      var b = mk('button', 'switch');
       b.type = 'button';
       b.setAttribute('role', 'switch');
+      b.setAttribute('aria-label', f.label);
       item.refresh = function () {
         var on = !!val[f.key];
         b.setAttribute('aria-checked', on ? 'true' : 'false');
-        b.innerHTML = chkHTML(on, on ? 'AN' : 'AUS');
+        b.title = on ? 'An' : 'Aus';
         b.disabled = !!item.disabled;
       };
-      b.addEventListener('click', function () { val[f.key] = !val[f.key]; Sound.play('click'); item.refresh(); changed(f.key); });
+      b.addEventListener('click', function () { val[f.key] = !val[f.key]; item.refresh(); changed(f.key); });
       c.appendChild(b);
     }
     function buildSelect(f, c, item) {
       var opts = optList(f);
       if (opts.length > 6) {
-        var sel = mk('select', 'inp text');
+        var sel = mk('select', 'inp');
         opts.forEach(function (o) { var op = mk('option', '', esc(o.label)); op.value = o.value; sel.appendChild(op); });
         sel.addEventListener('change', function () { val[f.key] = sel.value; changed(f.key); });
         item.refresh = function () { sel.value = val[f.key]; sel.disabled = !!item.disabled; };
         c.appendChild(sel);
         return;
       }
-      var wrap = mk('div', 'radio-list' + (opts.length <= 3 && opts.every(function (o) { return o.label.length < 16; }) ? ' inline' : ''));
+      var segmented = opts.length <= 3 && opts.every(function (o) { return o.label.length <= 16 && !o.help; });
+      var wrap = mk('div', segmented ? 'seg' : 'opt-list');
       wrap.setAttribute('role', 'radiogroup');
+      wrap.setAttribute('aria-label', f.label);
+      if (!segmented) item.row.classList.add('wide');
       var btns = opts.map(function (o) {
-        var b = mk('button', 'chk');
+        var b = mk('button', segmented ? '' : 'opt', segmented ? esc(o.label)
+          : '<span class="radio"></span><span>' + esc(o.label) + (o.help ? '<br><span class="dim">' + esc(o.help) + '</span>' : '') + '</span>');
         b.type = 'button';
         b.setAttribute('role', 'radio');
-        b.addEventListener('click', function () { val[f.key] = o.value; Sound.play('click'); item.refresh(); changed(f.key); });
+        b.addEventListener('click', function () { val[f.key] = o.value; item.refresh(); changed(f.key); });
         wrap.appendChild(b);
         return { b: b, o: o };
       });
@@ -975,7 +1106,7 @@
         btns.forEach(function (x) {
           var on = val[f.key] === x.o.value;
           x.b.setAttribute('aria-checked', on ? 'true' : 'false');
-          x.b.innerHTML = '<span class="box">' + (on ? '(•)' : '( )') + '</span><span>' + esc(x.o.label) + '</span>';
+          x.b.classList.toggle('on', on);
           x.b.disabled = !!item.disabled;
         });
       };
@@ -983,9 +1114,10 @@
     }
     function buildMulti(f, c, item) {
       var opts = optList(f);
-      var wrap = mk('div', 'radio-list');
+      item.row.classList.add('wide');
+      var wrap = mk('div', 'chips');
       var btns = opts.map(function (o) {
-        var b = mk('button', 'chk');
+        var b = mk('button', 'chip', esc(o.label));
         b.type = 'button';
         b.setAttribute('role', 'checkbox');
         b.addEventListener('click', function () {
@@ -993,7 +1125,6 @@
           var i = cur.indexOf(o.value);
           if (i >= 0) cur.splice(i, 1); else cur.push(o.value);
           val[f.key] = opts.map(function (x) { return x.value; }).filter(function (v) { return cur.indexOf(v) >= 0; });
-          Sound.play('click');
           item.refresh();
           changed(f.key);
         });
@@ -1006,10 +1137,9 @@
         btns.forEach(function (x) {
           var on = cur.indexOf(x.o.value) >= 0;
           x.b.setAttribute('aria-checked', on ? 'true' : 'false');
-          x.b.innerHTML = '<span class="box">' + (on ? '[■]' : '[ ]') + '</span><span>' + esc(x.o.label) + '</span>';
           x.b.disabled = !!item.disabled;
         });
-        hint.textContent = cur.length ? '' : '→ ' + (f.empty_label || 'Keine Auswahl = alle');
+        hint.textContent = cur.length ? '' : (f.empty_label || 'Keine Auswahl = alle');
       };
       c.appendChild(wrap);
       c.appendChild(hint);
@@ -1033,37 +1163,53 @@
       var min = toNum(f.min), max = toNum(f.max);
       var nullable = isNullable(f);
       var unit = pct ? '%' : (f.unit || '');
+      var autoLabel = String(f.null_label || f.auto_label || f.empty_label || 'Auto');
+      var box = mk('div', 'stepper');
       var minus = mk('button', 'step', '−'), plus = mk('button', 'step', '+');
       minus.type = plus.type = 'button';
       minus.title = 'weniger';
       plus.title = 'mehr';
+      minus.tabIndex = plus.tabIndex = -1;
       var inp = mk('input', 'inp');
       inp.type = 'text';
       inp.inputMode = 'decimal';
       inp.autocomplete = 'off';
       inp.spellcheck = false;
+      inp.setAttribute('aria-label', f.label);
       var auto = null;
       if (nullable) {
-        auto = mk('button', 'chk');
+        auto = mk('button', 'chip auto', esc(autoLabel));
         auto.type = 'button';
         auto.setAttribute('role', 'checkbox');
-        auto.title = 'Leer lassen = automatisch nach Sitzungsprofil';
+        auto.title = 'Automatisch – Wert ergibt sich aus Profil bzw. Vorsichtsstufe';
         auto.addEventListener('click', function () {
           if (val[f.key] === null) {
             var d = lastNum[f.key];
+            if (d == null) d = autoValue();
             if (d == null) d = toNum(f.default);
             if (d == null) d = min != null && max != null ? Number(((min + max) / 2).toFixed(dec + 2)) : (min != null ? min : 0);
             val[f.key] = d;
+            item.badInput = false;
           } else {
             lastNum[f.key] = val[f.key];
             val[f.key] = null;
+            item.badInput = false;
           }
-          Sound.play('click');
           item.refresh();
           changed(f.key);
         });
       }
-      function show(v) { return v === null ? '' : nfPlain(dec).format(Number((v * mul).toFixed(dec + 2))); }
+      function showV(v) { return v === null ? '' : nfPlain(dec).format(Number((v * mul).toFixed(dec + 2))); }
+      /* Wert, den „Auto“ gerade bedeutet (aus dem Schema oder aus der gewählten Vorsichtsstufe) */
+      function autoValue() {
+        var av = toNum(f.auto_value);
+        if (av !== null) return av;
+        var ld = LEVEL_DEFAULTS[f.key];
+        if (!ld) return null;
+        var lv = Object.prototype.hasOwnProperty.call(val, 'CAUTION_LEVEL') ? val.CAUTION_LEVEL : env().CAUTION_LEVEL;
+        var i = LEVEL_IDX[str(lv)];
+        return ld[i == null ? 1 : i];
+      }
       function stepBy(dir) {
         var cur = val[f.key];
         if (cur === null) cur = toNum(f.default) !== null ? toNum(f.default) : (min !== null ? min : 0);
@@ -1071,7 +1217,7 @@
         if (min !== null) n = Math.max(min, n);
         if (max !== null) n = Math.min(max, n);
         val[f.key] = Number(n.toFixed(dec + (pct ? 2 : 0) + 2));
-        Sound.play('click');
+        item.badInput = false;
         item.refresh();
         changed(f.key);
       }
@@ -1087,11 +1233,11 @@
           item.badInput = n === null;
           if (n !== null) val[f.key] = Number((n / mul).toFixed(dec + 4));
         }
-        inp.classList.toggle('bad', !!item.badInput);
-        if (auto) { var on = val[f.key] === null; auto.setAttribute('aria-checked', on ? 'true' : 'false'); auto.innerHTML = chkHTML(on, 'AUTO'); }
+        box.classList.toggle('bad', !!item.badInput);
+        if (auto) auto.setAttribute('aria-checked', val[f.key] === null ? 'true' : 'false');
         changed(f.key);
       });
-      inp.addEventListener('blur', function () { if (!item.badInput) inp.value = show(val[f.key]); });
+      inp.addEventListener('blur', function () { if (!item.badInput) inp.value = showV(val[f.key]); });
       inp.addEventListener('keydown', function (e) {
         if (e.key === 'ArrowUp') { e.preventDefault(); stepBy(1); }
         else if (e.key === 'ArrowDown') { e.preventDefault(); stepBy(-1); }
@@ -1099,29 +1245,32 @@
       item.refresh = function () {
         var v = val[f.key];
         var isAuto = nullable && v === null;
-        if (document.activeElement !== inp || isAuto) inp.value = show(v);
-        inp.placeholder = isAuto ? String(f.null_label || f.auto_label || f.empty_label || 'AUTO').toUpperCase() : '';
+        if (document.activeElement !== inp || isAuto) inp.value = showV(v);
+        var av = isAuto ? autoValue() : null;
+        inp.placeholder = isAuto ? (av !== null ? showV(av) : 'Auto') : '';
+        inp.title = isAuto ? (av !== null ? autoLabel + ': derzeit ' + showV(av) + (unit ? ' ' + unit : '') : autoLabel) : '';
         inp.disabled = !!item.disabled || isAuto;
         minus.disabled = plus.disabled = !!item.disabled || isAuto;
+        box.classList.toggle('bad', !!item.badInput);
         if (auto) {
           auto.setAttribute('aria-checked', isAuto ? 'true' : 'false');
-          auto.innerHTML = chkHTML(isAuto, 'AUTO');
           auto.disabled = !!item.disabled;
         }
       };
-      c.appendChild(minus);
-      c.appendChild(inp);
-      c.appendChild(plus);
+      box.appendChild(minus);
+      box.appendChild(inp);
+      box.appendChild(plus);
+      c.appendChild(box);
       if (unit) c.appendChild(mk('span', 'unit', esc(unit)));
       if (auto) c.appendChild(auto);
-      var rng = [];
-      if (min !== null && max !== null) rng.push(nfPlain(dec).format(min * mul) + ' – ' + nfPlain(dec).format(max * mul));
-      else if (min !== null) rng.push('ab ' + nfPlain(dec).format(min * mul));
-      else if (max !== null) rng.push('bis ' + nfPlain(dec).format(max * mul));
-      if (rng.length) c.appendChild(mk('span', 'range-hint', '(' + esc(rng[0]) + ')'));
+      var rng = '';
+      if (min !== null && max !== null) rng = nfPlain(dec).format(min * mul) + ' – ' + nfPlain(dec).format(max * mul);
+      else if (min !== null) rng = 'ab ' + nfPlain(dec).format(min * mul);
+      else if (max !== null) rng = 'bis ' + nfPlain(dec).format(max * mul);
+      if (rng) c.appendChild(mk('span', 'range-hint', 'Bereich ' + esc(rng) + (unit ? ' ' + esc(unit) : '')));
       item.validate = function () {
         if (item.disabled) return '';
-        if (item.badInput) return 'Bitte eine gültige Zahl eingeben' + (nullable ? ' (oder AUTO wählen).' : '.');
+        if (item.badInput) return 'Bitte eine gültige Zahl eingeben' + (nullable ? ' (oder „' + autoLabel + '“ wählen).' : '.');
         var v = val[f.key];
         if (v === null) return nullable ? '' : 'Bitte einen Wert eingeben.';
         if (min !== null && v < min - 1e-9) return 'Der Wert muss mindestens ' + nfPlain(dec).format(min * mul) + (unit ? ' ' + unit : '') + ' sein.';
@@ -1133,7 +1282,7 @@
     function validateField(key) {
       var item = ctl[key];
       var e = item.validate ? item.validate() : '';
-      item.err.textContent = e ? '▲ ' + e : '';
+      item.err.textContent = e;
       item.err.hidden = !e;
       item.row.classList.toggle('invalid', !!e);
       return e;
@@ -1168,21 +1317,34 @@
         if (item.disabled !== dis) { item.disabled = dis; item.row.classList.toggle('disabled', dis && !hide); item.refresh(); validateField(f.key); }
       });
     }
+    function updateMarks() {
+      groups.forEach(function (g, gi) {
+        var dirty = false, bad = false;
+        byGroup[g].forEach(function (f) {
+          if (!same(val[f.key], orig[f.key])) dirty = true;
+          if (!ctl[f.key].row.hidden && ctl[f.key].row.classList.contains('invalid')) bad = true;
+        });
+        var mark = navBtns[gi].querySelector('.mark');
+        mark.className = 'mark' + (bad ? ' err' : dirty ? ' dirty' : '');
+        navBtns[gi].title = bad ? 'Bitte Eingaben prüfen' : dirty ? 'Geändert' : '';
+      });
+    }
     function refreshAll() {
       fields.forEach(function (f) { ctl[f.key].refresh(); });
       refreshDeps();
       fields.forEach(function (f) { validateField(f.key); });
       updateNote();
+      updateMarks();
     }
     function envChanged() {
       return fields.some(function (f) { return fieldScope(f) === 'env' && !same(val[f.key], orig[f.key]); });
     }
     function updateNote(errText) {
       var html = '';
-      if (errText) html += '<div class="err">✖ ' + esc(errText) + '</div>';
+      if (errText) html += '<div class="err">' + esc(errText) + '</div>';
       var st = snap().status;
       if (envChanged() && (st === 'RUNNING' || st === 'PAUSED' || st === 'HALTED' || st === 'STARTING')) {
-        html += '<div class="note">Hinweis: Beim Speichern startet der Bot mit den neuen Einstellungen neu. Offene Positionen bleiben durch SL/TP geschützt und werden übernommen.</div>';
+        html += '<div class="note">Beim Speichern startet der Bot mit den neuen Einstellungen neu. Offene Positionen bleiben durch Stop-Loss und Take-Profit geschützt und werden übernommen.</div>';
       }
       if (msg._html !== html) { msg.innerHTML = html; msg._html = html; }
     }
@@ -1197,9 +1359,12 @@
       if (saving) return;
       var bad = null;
       fields.forEach(function (f) { if (validateField(f.key) && !bad) bad = ctl[f.key]; });
+      updateMarks();
       if (bad) {
         updateNote('Bitte die markierten Felder korrigieren.');
-        bad.row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        var gi = groups.indexOf(bad.f.group);
+        if (gi >= 0 && gi !== active) setActive(gi);
+        bad.row.scrollIntoView({ block: 'center' });
         Sound.play('error');
         return;
       }
@@ -1216,22 +1381,22 @@
         S.preview = null;
         applyPrefs();
         modal.close(false);
-        toast('SETUP', 'Keine Änderungen.', '', 2500);
+        toast('Einstellungen', 'Keine Änderungen.', '', 2500);
         return;
       }
       if (patch.app && patch.app.lid_mode === true) {
         var ok = await confirmBox({
-          title: 'DECKEL-MODUS', icon: '!', kind: 'warn',
+          title: 'Deckel-Modus', icon: 'moon', kind: 'warn',
           html: '<p><b>Weiterlaufen bei zugeklapptem Deckel einschalten?</b></p>' +
             '<p class="dim">macOS fragt gleich nach deinem Admin-Passwort. Bitte nur mit angeschlossenem Netzteil ' +
-            'und auf einer harten, freien Fläche betreiben (Wärme!). Ausschalten jederzeit hier im Setup.</p>',
-          okLabel: '<u>J</u>A, EINSCHALTEN'
+            'und auf einer harten, freien Fläche betreiben (Wärme!). Ausschalten jederzeit hier in den Einstellungen.</p>',
+          okLabel: 'Einschalten'
         });
         if (!ok) return;
       }
       saving = true;
       bSave.disabled = true;
-      bSave.textContent = 'SPEICHERE …';
+      bSave.textContent = 'Speichere …';
       updateNote();
       try {
         var r = await post('/api/settings', patch);
@@ -1243,17 +1408,16 @@
         S.preview = null;
         applyPrefs();
         modal.close(true);
-        toast('GESPEICHERT', r.message || 'Einstellungen gespeichert.', 'up', 6000);
-        Sound.play('open');
+        toast('Gespeichert', r.message || 'Einstellungen gespeichert.', 'up', 6000);
+        Sound.play('info');
         render();
       } catch (e) {
         updateNote(e.message || 'Speichern fehlgeschlagen.');
         Sound.play('error');
-        msg.scrollIntoView({ block: 'nearest' });
       } finally {
         saving = false;
         bSave.disabled = false;
-        bSave.textContent = 'SPEICHERN';
+        bSave.textContent = 'Speichern';
       }
     }
   }
@@ -1269,195 +1433,156 @@
   function render() {
     applyPrefs();
     renderHeader();
+    renderNotice();
     renderQuote();
     renderAccount();
     renderControls();
-    renderSignals();
-    renderStats();
+    renderGuard();
     renderPositions();
     renderJournal();
+    renderNews();
+    renderSignal();
+    renderLogStat();
     updateTitle();
-    chartDirty = true;
+    scheduleChart();
   }
 
   function renderHeader() {
-    var s = snap();
+    var s = snap(), st = s.status;
     setText('h-symbol', fmtSymbol(s.symbol));
-    var st = s.status;
-    var meta = !S.connected ? [S.quitting ? 'BEENDET' : 'OFFLINE', 'red', !S.quitting]
-      : STATUS[st] || [st ? String(st).toUpperCase() : 'WARTE …', 'yellow', false];
-    var led = $('h-led');
-    var ledCls = 'led ' + meta[1] + (meta[2] ? ' blink' : '');
-    if (led.className !== ledCls) led.className = ledCls;
-    var hs = $('h-status');
-    setText(hs, meta[0]);
-    hs.className = 'st-' + meta[1];
-    hs.title = s.status_text || '';
+    setText('q-sym', fmtSymbol(s.symbol));
+    var meta;
+    if (!S.connected) meta = S.quitting ? ['Beendet', 'st-off'] : [S.everConnected ? 'Offline' : 'Verbinde …', S.everConnected ? 'st-err' : 'st-off'];
+    else if (st === 'HALTED' && /tagesziel/i.test(str(s.halted_reason))) meta = ['Tagesziel erreicht', 'st-pause'];
+    else meta = STATUS[st] || [st ? String(st) : 'Warte …', 'st-wait'];
+    var stale = S.connected && S.lastState && Date.now() - S.lastState > 5000;
+    var pill = $('h-status');
+    setCls(pill, 'pill ' + meta[1]);
+    setHTML('h-status-txt', esc(meta[0]) + (stale ? ' <span class="stale">· verzögert</span>' : ''));
+    pill.title = (s.status_text || '') + (stale ? '\nSeit einigen Sekunden keine neuen Daten vom Bot.' : '');
 
     var sess = s.session;
     var sh = '—';
     if (sess && (sess.label || sess.key)) {
-      sh = esc(String(sess.label || sess.key).toUpperCase());
-      if (sess.trade === false) sh += ' <span class="notrade">· KEIN HANDEL</span>';
+      sh = esc(String(sess.label || sess.key));
+      if (sess.trade === false) sh += ' <span class="notrade">· kein Handel</span>';
     }
     setHTML('h-session', sh);
-    var open = (sess && LAMPS[sess.key]) || [];
-    ['clk-tokyo', 'clk-london', 'clk-ny'].forEach(function (id) { setCls(id, 'open', open.indexOf(id) >= 0); });
 
-    var conn = $('h-conn');
-    var stale = S.connected && S.lastState && Date.now() - S.lastState > 5000;
-    setText(conn, !S.connected ? '○ OFFLINE' : stale ? '◌ VERZÖGERT' : '● ONLINE');
-    conn.classList.toggle('on', S.connected && !stale);
-    conn.classList.toggle('warn', !!stale);
-
-    /* Deckel-Modus (systemweit kein Ruhezustand) immer sichtbar machen; sonst kleines „WACH“ (caffeinate) */
+    /* Deckel-Modus (systemweit kein Ruhezustand) immer sichtbar machen; sonst kleines „Wach“ (caffeinate) */
     var app = obj(s.app), lid = $('h-lid');
-    if (lid) {
-      var lidOn = S.connected && app.lid_mode === true;
-      var awake = S.connected && !lidOn && app.keep_awake_active === true;
-      lid.hidden = !(lidOn || awake);
-      setCls('hdr', 'has-lid', !lid.hidden);
-      setHTML(lid, '<span class="lid-ico">' + (lidOn ? '☾' : '☀') + '</span><span class="lid-txt"> ' +
-        (lidOn ? 'DECKEL AN' : 'WACH') + '</span>');
-      var lidCls = 'badge ' + (lidOn ? 'lid' : 'awake');
-      if (lid.className !== lidCls) lid.className = lidCls;
-      lid.title = lidOn ? 'Deckel-Modus AKTIV: Der Mac schläft auch zugeklappt nicht ein – auch nach dem Beenden ' +
-        'der App. Nur mit Netzteil verwenden! Ausschalten: F2 → App & Mac.'
-        : 'Mac bleibt wach, solange der Bot läuft (bei offenem Deckel).';
-    }
+    var lidOn = S.connected && app.lid_mode === true;
+    var awake = S.connected && !lidOn && app.keep_awake_active === true;
+    lid.hidden = !(lidOn || awake);
+    setHTML(lid, lidOn ? icon('moon') + 'Deckel-Modus' : icon('sun'));
+    setCls(lid, 'badge ' + (lidOn ? 'lid' : 'awake'));
+    lid.title = lidOn ? 'Deckel-Modus aktiv: Der Mac schläft auch zugeklappt nicht ein – auch nach dem Beenden ' +
+      'der App. Nur mit Netzteil verwenden! Ausschalten: Einstellungen → App & Mac.'
+      : 'Mac bleibt wach, solange der Bot läuft (bei offenem Deckel).';
 
     var acc = s.account;
     var mode = acc && acc.mode ? String(acc.mode).toUpperCase() : '';
     var badge = $('h-mode');
-    setText(badge, mode || (S.connected ? 'KEIN KONTO' : '—'));
-    badge.className = 'badge' + (mode === 'DEMO' ? ' demo' : mode === 'REAL' || mode === 'LIVE' ? ' real' : '');
+    setText(badge, mode === 'DEMO' ? 'DEMO' : mode === 'REAL' || mode === 'LIVE' ? 'ECHTGELD' : mode || (S.connected ? 'KEIN KONTO' : '—'));
+    setCls(badge, 'badge' + (mode === 'DEMO' ? ' demo' : mode === 'REAL' || mode === 'LIVE' ? ' real' : ''));
+    badge.title = mode === 'DEMO' ? 'Demo-Konto (Spielgeld)' : mode === 'REAL' || mode === 'LIVE' ? 'Achtung: Echtgeld-Konto!' : 'Kontoart';
+  }
+
+  function renderNotice() {
+    var t = noticeText();
+    var on = !!t && t !== S.noticeAcked && S.connected;
+    show('notice', on);
+    if (on) setText('notice-text', t);
   }
 
   var lastBid = null, lastAsk = null;
-  function pxHTML(v, d) {
-    if (!isNum(v)) return '<span class="q-pre q-none">----,</span><span class="q-big q-none">--</span>';
-    var s = fmt(v, d);
-    var pre, big, sup = '';
-    if (d >= 2) {
-      var i = s.lastIndexOf(',');
-      pre = s.slice(0, i + 1);
-      var dec = s.slice(i + 1);
-      big = dec.slice(0, 2);
-      sup = dec.slice(2);
-    } else if (d === 1) {
-      pre = s.slice(0, -1); big = s.slice(-1);
-    } else {
-      pre = s.slice(0, -2); big = s.slice(-2);
-    }
-    return '<span class="q-pre">' + esc(pre) + '</span><span class="q-big">' + esc(big) + '</span>' +
-      (sup ? '<span class="q-pre">' + esc(sup) + '</span>' : '');
-  }
-  function tickDir(box, arrow, v, last) {
-    if (!isNum(v) || !isNum(last) || v === last) return;
+  function tickDir(box, v, last) {
+    if (!isNum(v)) { box.classList.remove('dir-up', 'dir-down'); return; }
+    if (!isNum(last) || v === last) return;
     var up = v > last;
     box.classList.toggle('dir-up', up);
     box.classList.toggle('dir-down', !up);
-    setText(arrow, up ? '▲' : '▼');
-    box.classList.remove('tick-up', 'tick-down');
-    void box.offsetWidth;
-    box.classList.add(up ? 'tick-up' : 'tick-down');
-    clearTimeout(box._t);
-    box._t = setTimeout(function () { box.classList.remove('tick-up', 'tick-down'); }, 260);
+  }
+  function windowFirstPrice() {
+    var pts = arr(S.hist.prices);
+    for (var i = 0; i < pts.length; i++) if (Array.isArray(pts[i]) && isNum(pts[i][1])) return pts[i][1];
+    return null;
   }
   function renderQuote() {
-    var s = snap(), tk = s.tick, d = digits(), mk2 = s.market;
+    var s = snap(), tk = s.tick, d = digits(), m = s.market;
     var bid = tk && isNum(tk.bid) ? tk.bid : null, ask = tk && isNum(tk.ask) ? tk.ask : null;
-    setHTML('q-bid', pxHTML(bid, d));
-    setHTML('q-ask', pxHTML(ask, d));
-    tickDir($('q-bid-box'), 'q-bid-arrow', bid, lastBid);
-    tickDir($('q-ask-box'), 'q-ask-arrow', ask, lastAsk);
-    if (bid === null) { $('q-bid-box').classList.remove('dir-up', 'dir-down'); setText('q-bid-arrow', ''); }
-    if (ask === null) { $('q-ask-box').classList.remove('dir-up', 'dir-down'); setText('q-ask-arrow', ''); }
+    setText('q-bid', fmt(bid, d));
+    setText('q-ask', fmt(ask, d));
+    tickDir($('q-bid-box'), bid, lastBid);
+    tickDir($('q-ask-box'), ask, lastAsk);
     lastBid = bid;
     lastAsk = ask;
+    var mid = bid !== null && ask !== null ? (bid + ask) / 2 : null;
+    var live = S.connected && mid !== null && ['RUNNING', 'PAUSED', 'HALTED'].indexOf(s.status) >= 0;
+    var midEl = $('q-mid');
+    var lastP = null;
+    if (mid === null) { var hp = validPts(S.hist.prices); if (hp.length) lastP = hp[hp.length - 1]; }
+    setText(midEl, mid !== null ? fmt(mid, d) : lastP ? fmt(lastP[1], d) : '–');
+    toggle(midEl, 'none', mid === null && !lastP);
+    toggle(midEl, 'stale', !live);
+    midEl.title = !live && lastP ? 'Letzter bekannter Kurs – keine Live-Kurse' : '';
     var sp = tk ? toNum(tk.spread_pts) : null;
     if (sp === null && bid !== null && ask !== null) sp = (ask - bid) * Math.pow(10, d);
     var spEl = $('q-spread');
-    setText(spEl, sp === null ? '--' : fmt(sp, 0));
-    var spMean = mk2 ? toNum(mk2.spread_mean_pts) : null;
-    var maxSp = toNum(obj(S.settings.env).MAX_SPREAD_POINTS);
-    spEl.classList.toggle('wide', sp !== null && ((spMean !== null && sp > spMean * 1.6) || (maxSp !== null && sp > maxSp)));
-    var mid = bid !== null && ask !== null ? (bid + ask) / 2 : null;
-    setText('q-mid', fmt(mid, d));
-    var pts = arr(S.hist.prices);
-    var first = null;
-    for (var i = 0; i < pts.length; i++) { if (Array.isArray(pts[i]) && isNum(pts[i][1])) { first = pts[i][1]; break; } }
+    setText(spEl, sp === null ? '—' : fmt(sp, 0));
+    var spMean = m ? toNum(m.spread_mean_pts) : null;
+    var maxSp = toNum(env().MAX_SPREAD_POINTS);
+    toggle(spEl, 'wide', sp !== null && ((spMean !== null && sp > spMean * 1.6) || (maxSp !== null && sp > maxSp)));
+    var first = windowFirstPrice();
     var chg = mid !== null && first !== null ? mid - first : null;
-    setText('q-chg', fmtSigned(chg, d));
-    signCls('q-chg', chg);
-    var rg = mk2 && mk2.regime ? String(mk2.regime).toUpperCase() : '';
-    setText('q-regime', rg ? (REGIMES[rg] || rg) : '—');
-    setText('q-spmean', spMean !== null ? fmt(spMean, 0) + ' PTS' : '—');
-    var hi = mk2 ? toNum(mk2.hi) : null, lo = mk2 ? toNum(mk2.lo) : null;
-    var hl = $('q-hl');
-    setText(hl, hi !== null && lo !== null ? fmt(hi - lo, d) : '—');
-    hl.title = hi !== null && lo !== null ? 'Hoch ' + fmt(hi, d) + ' / Tief ' + fmt(lo, d) + ' (Breakout-Fenster)' : '';
+    var chEl = $('q-chg');
+    if (chg !== null) setText(chEl, fmtSigned(chg, d) + ' (' + fmtSigned(chg / first * 100, 2) + ' %)');
+    else if (lastP) { var lpd = new Date(lastP[0] * 1000); setText(chEl, 'Stand ' + pad2(lpd.getHours()) + ':' + pad2(lpd.getMinutes())); }
+    else setText(chEl, '');
+    signCls(chEl, chg);
     var age = tk ? toNum(tk.age_ms) : null;
-    var ageEl = $('q-age');
-    setText(ageEl, age === null ? '—' : age >= 10000 ? fmt(age / 1000, 0) + ' S' : fmt(age, 0) + ' MS');
-    ageEl.classList.toggle('warn', age !== null && age > 3000);
-    var st = obj(s.stats);
-    setText('q-title-r', isNum(st.tick_rate) ? fmt(st.tick_rate, 1) + ' TICKS/S' : fmtSymbol(s.symbol));
-    var se = s.session;
-    setHTML('q-session', se && (se.label || se.key)
-      ? esc(String(se.label || se.key).toUpperCase()) + (se.trade === false ? ' <span class="notrade">· PAUSE</span>' : ' <span class="up">✓</span>')
-      : '—');
+    var st = obj(s.stats), tr = $('q-title-r');
+    if (live && age !== null && age > 3000) {
+      setHTML(tr, '<span class="warn">Kurs ' + esc(age >= 10000 ? fmt(age / 1000, 0) + ' s' : fmt(age / 1000, 1) + ' s') + ' alt</span>');
+      tr.title = 'Seit einigen Sekunden kein neuer Kurs vom Broker.';
+    } else {
+      setHTML(tr, live && isNum(st.tick_rate) && st.tick_rate > 0 ? esc(fmt(st.tick_rate, 1)) + ' Ticks/s' : '');
+      tr.title = age !== null ? 'Letzter Kurs vor ' + fmt(age, 0) + ' ms' : '';
+    }
   }
 
-  function bar(frac, cells, cls) {
-    frac = clamp(frac, 0, 1);
-    var exact = frac * cells, full = Math.floor(exact), rem = exact - full;
-    var s = '█'.repeat(full);
-    var part = '';
-    if (full < cells && rem > 0.2) part = rem > 0.7 ? '▓' : rem > 0.45 ? '▒' : '░';
-    var empty = cells - full - (part ? 1 : 0);
-    return '<span class="' + (cls || '') + '">' + s + part + '</span><span class="e">' + '·'.repeat(Math.max(0, empty)) + '</span>';
-  }
-  function goalCells() { var w = window.innerWidth; return w >= 1400 ? 14 : w >= 1181 ? 11 : w >= 1100 ? 9 : 16; }
   function renderAccount() {
-    var s = snap(), a = s.account || null, st = obj(s.stats), cur = currency();
-    setText('a-equity', a ? fmt(a.equity, 2) : '—');
+    var s = snap(), a = s.account || null, st = obj(s.stats), cur = curSfx();
+    setHTML('a-equity', a && isNum(a.equity) ? esc(fmt(a.equity, 2)) + (cur ? '<span class="cur">' + esc(cur.trim()) + '</span>' : '') : '–');
+    toggle('a-equity', 'none', !(a && isNum(a.equity)));
     var today = toNum(st.today);
     var tEl = $('a-today');
-    setText(tEl, today === null ? '—' : fmtSigned(today, 2));
+    setText(tEl, today === null ? '–' : fmtSigned(today, 2) + cur);
+    toggle(tEl, 'none', today === null);
     signCls(tEl, today);
-    setText('a-balance', a ? fmt(a.balance, 2) + (cur ? ' ' + cur : '') : '—');
+    setText('a-balance', a ? fmt(a.balance, 2) + cur : '—');
     var fl = a ? toNum(a.profit) : null;
-    setText('a-float', fl === null ? '—' : fmtSigned(fl, 2));
+    setText('a-float', fl === null ? '—' : fmtSigned(fl, 2) + cur);
     signCls('a-float', fl);
-    setText('a-margin', a ? fmt(a.margin_free, 2) : '—');
-    var vol = toNum(s.volume);
-    var lm = s.lot_mode === 'max' ? ' MAX' : s.lot_mode === 'fix' || s.lot_mode === 'fixed' ? ' FIX' : '';
-    setText('a-lot', vol === null ? '—' : fmt(vol, 2) + lm);
-    setText('c-lot', vol === null ? '—' : fmt(vol, 2));
+    setText('a-margin', a ? fmt(a.margin_free, 2) + cur : '—');
+    var g = objOrNull(s.guard);
     var tr = $('a-title-r');
     if (a && (a.login || a.server)) {
-      setText(tr, (a.login ? '#' + a.login : '') + (isNum(a.leverage) ? ' · 1:' + a.leverage : '') + (cur ? ' · ' + cur : ''));
+      setText(tr, (a.login ? '#' + a.login : '') + (isNum(a.leverage) ? ' · 1:' + a.leverage : ''));
       tr.title = (a.server || '') + (a.login ? ' – Konto ' + a.login : '');
-    } else setText(tr, cur || '—');
+    } else { setText(tr, currency() || ''); tr.title = ''; }
 
-    var env = obj(S.settings.env);
-    var target = toNum(env.DAILY_PROFIT_TARGET), limit = toNum(env.DAILY_LOSS_LIMIT);
-    var g = $('a-goal');
-    if (today !== null && today < 0 && limit !== null && limit > 0) {
-      g.hidden = false;
-      setText('a-goal-lbl', 'VERLUST-LIMIT');
-      setHTML('a-goal-bar', bar(-today / limit, goalCells(), 'down'));
-      setText('a-goal-val', fmt(-today, -today < 10 ? 2 : 0) + ' / ' + fmt(limit, limit % 1 ? 2 : 0));
-    } else if (target !== null && target > 0) {
-      g.hidden = false;
-      setText('a-goal-lbl', 'TAGESZIEL');
-      setHTML('a-goal-bar', bar((today || 0) / target, goalCells(), (today || 0) >= target ? 'up' : ''));
+    var e = env();
+    var target = toNum(e.DAILY_PROFIT_TARGET);
+    var bar = $('a-goal-bar');
+    if (target !== null && target > 0) {
+      show('a-goal', true);
+      setText('a-goal-lbl', 'Tagesziel');
+      bar.parentNode.className = 'bar' + ((today || 0) >= target ? ' good' : '');
+      bar.style.width = clamp((today || 0) / target * 100, 0, 100) + '%';
       var tg = Math.max(0, today || 0);
-      setText('a-goal-val', fmt(tg, tg < 10 ? 2 : 0) + ' / ' + fmt(target, target % 1 ? 2 : 0));
-    } else {
-      g.hidden = true;
-    }
+      setText('a-goal-val', fmt(tg, 2) + ' / ' + fmt(target, target % 1 ? 2 : 0) + cur);
+    } else show('a-goal', false);
   }
 
   function renderControls() {
@@ -1468,166 +1593,194 @@
       if (act in c) b.disabled = !c[act];
     });
     var p = isPaused();
-    setText('k-pause-lbl', p ? 'WEITER' : 'PAUSE');
-    setText('k-pause-ico', p ? '▶' : '❚❚');
-    setText('fk-pause', p ? 'WEITER' : 'PAUSE');
-    var kp = document.querySelector('.k-pause');
-    if (kp) kp.classList.toggle('is-paused', p);
+    setText('k-pause-lbl', p ? 'Weiter' : 'Pause');
+    var use = $('k-pause-use');
+    if (use && use.getAttribute('href') !== (p ? '#i-play' : '#i-pause')) use.setAttribute('href', p ? '#i-play' : '#i-pause');
+    toggle('k-pause', 'go', p && c.pause);
+    var startBtn = document.querySelector('#p-control [data-act="start"]');
+    if (startBtn) startBtn.classList.toggle('go', !!c.start);
 
     var txt = s.status_text || (S.connected ? (S.snap ? '' : 'Lade Daten …') : 'Keine Verbindung zum Bot-Server …');
     if (!txt && s.status) txt = (STATUS[s.status] || [s.status])[0];
     setText('c-status-text', txt);
     $('c-status').title = txt;
     var al = $('c-alert');
-    var alert = '';
-    var warnOnly = false;
-    if (s.error) alert = '✖ ' + s.error;
-    else if (s.halted_reason) { alert = '■ ' + s.halted_reason; warnOnly = /tagesziel/i.test(s.halted_reason); }
-    else if (s.session && s.session.trade === false && (s.status === 'RUNNING')) { alert = '◌ Sitzung ohne Handel – Bot wartet'; warnOnly = true; }
-    al.hidden = !alert;
+    var alert = '', cls = 'ctl-alert';
+    if (s.error) alert = s.error;
+    else if (s.halted_reason) { alert = s.halted_reason; if (/tagesziel/i.test(s.halted_reason)) cls += ' soft'; }
+    else if (s.session && s.session.trade === false && s.status === 'RUNNING') { alert = 'Sitzung ohne Handel – der Bot wartet.'; cls += ' soft'; }
+    show(al, !!alert);
     setText(al, alert);
+    setCls(al, cls);
     al.title = alert;
-    al.classList.toggle('warn', warnOnly);
-    setText('c-mode', s.strategy ? (STRATS[s.strategy] || String(s.strategy).toUpperCase()) : '—');
-    setText('c-backend', s.backend ? (BACKENDS[s.backend] || String(s.backend).toUpperCase()) : '—');
+    var parts = [];
+    if (s.strategy) parts.push(STRATS[s.strategy] || String(s.strategy));
+    if (s.backend) parts.push(BACKENDS[s.backend] || String(s.backend));
+    setText('c-meta', parts.join(' · ') || '—');
   }
 
-  var GKEYS = ['bo_long', 'bo_short', 'mr_long', 'mr_short'];
-  function gaugeHTML(v, min, cells) {
-    var hasV = isNum(v);
-    v = hasV ? clamp(v, 0, 1) : 0;
-    var mIdx = isNum(min) ? clamp(Math.round(min * cells), 0, cells) : -1;
-    var exact = v * cells, full = Math.floor(exact), rem = exact - full;
-    var hot = hasV && isNum(min) && v >= min && v > 0;
-    var out = '', run = '', runCls = null;
-    function flush() { if (run) { out += runCls ? '<span class="' + runCls + '">' + run + '</span>' : run; run = ''; } }
-    function push(ch, cls) { if (cls !== runCls) { flush(); runCls = cls; } run += ch; }
-    for (var i = 0; i < cells; i++) {
-      if (i === mIdx) { push('┃', 'm'); }
-      if (!hasV) push('·', 'e');
-      else if (i < full) push('█', hot ? 'f-hot' : null);
-      else if (i === full && rem > 0.2) push(rem > 0.7 ? '▓' : rem > 0.45 ? '▒' : '░', hot ? 'f-hot' : null);
-      else push('·', 'e');
+  function meter(id, cur, max, valTxt, mode) {
+    var box = $(id);
+    if (!box) return;
+    var i = box.querySelector('.bar > i'), barEl = box.querySelector('.bar');
+    var frac = isNum(cur) && isNum(max) && max > 0 ? clamp(cur / max, 0, 1) : 0;
+    i.style.width = (frac * 100).toFixed(1) + '%';
+    var cls = 'bar';
+    if (mode === 'loss') cls += frac >= 1 ? ' full' : ' loss';
+    else if (isNum(cur) && isNum(max) && max > 0 && cur >= max) cls += ' full';
+    if (barEl.className !== cls) barEl.className = cls;
+    setText(box.querySelector('.num'), valTxt);
+  }
+  function trendHTML(tf, t) {
+    t = str(t).toUpperCase();
+    var v = t === 'UP' ? '<span class="up" title="Aufwärtstrend">▲</span>' : t === 'DOWN' ? '<span class="down" title="Abwärtstrend">▼</span>'
+      : t === 'FLAT' ? '<span class="dim" title="Seitwärts">→</span>' : '<span class="faint" title="noch keine Daten">–</span>';
+    return '<span class="trend"><span class="tf">' + tf + '</span>' + v + '</span>';
+  }
+  function renderGuard() {
+    var s = snap(), g = objOrNull(s.guard), e = env(), cur = curSfx();
+    var lvKey = g ? str(g.caution) : str(e.CAUTION_LEVEL);
+    var lvTxt = g && g.caution_label ? String(g.caution_label) : (CAUTION[lvKey] || (lvKey ? lvKey : '—'));
+    var lvEl = $('g-level');
+    setText(lvEl, lvTxt);
+    setCls(lvEl, 'tag' + (lvKey === 'normal' || !g ? ' muted' : ''));
+    show(lvEl, lvTxt !== '—');
+    if (!g) {
+      var rp0 = toNum(e.RISK_PER_TRADE_PCT), lm0 = lotModeOf(e.lot_mode), cd = CAUTION_DEFAULTS[lvKey] || null;
+      setHTML('g-risk', lm0 === 'max' ? '<span class="down txt">Max. Margin – sehr riskant</span>'
+        : lm0 === 'fix' ? '<span class="txt">Feste Lot-Größe</span>' : rp0 !== null ? esc(fmt(rp0, 1)) + ' %' : '—');
+      var mh0 = toNum(e.MAX_TRADES_PER_HOUR), md0 = toNum(e.MAX_TRADES_PER_DAY), sp0 = toNum(e.LOSS_STREAK_PAUSE);
+      if (mh0 === null && cd) mh0 = cd[0];
+      if (md0 === null && cd) md0 = cd[1];
+      if (sp0 === null && cd) sp0 = cd[2];
+      meter('g-m-hour', null, mh0, '– / ' + (mh0 === null ? '—' : fmt(mh0, 0)));
+      meter('g-m-day', null, md0, '– / ' + (md0 === null ? '—' : fmt(md0, 0)));
+      var today0 = toNum(obj(s.stats).today), lim0 = toNum(e.DAILY_LOSS_LIMIT_PCT), abs0 = toNum(e.DAILY_LOSS_LIMIT);
+      var loss0 = today0 !== null && today0 < 0 ? -today0 : today0 !== null ? 0 : null;
+      if (lim0 !== null && lim0 > 0) meter('g-m-loss', null, null, 'Limit ' + fmt(lim0, lim0 % 1 ? 1 : 0) + ' %', 'loss');
+      else if (abs0 !== null && abs0 > 0) meter('g-m-loss', loss0, abs0, (loss0 === null ? '–' : fmt(loss0, 2)) + ' / ' + fmt(abs0, 0) + cur, 'loss');
+      else meter('g-m-loss', null, null, 'aus', 'loss');
+      setHTML('g-streak', '–' + (sp0 !== null ? '<span class="dim"> / ' + esc(fmt(sp0, 0)) + '</span>' : ''));
+      $('g-streak-tile').title = 'Verluste in Folge' + (sp0 !== null ? ' – ab ' + fmt(sp0, 0) + ' macht der Bot eine Pause.' : '');
+      setHTML('g-trend', trendHTML('M5', null) + trendHTML('M15', null));
+      show('g-block', false);
+      var dec0 = $('g-decision');
+      show(dec0, true);
+      var runningNoGuard = ['RUNNING', 'PAUSED', 'HALTED', 'STARTING'].indexOf(s.status) >= 0;
+      setHTML(dec0, !S.connected ? 'Keine Verbindung zum Bot.' : runningNoGuard ? 'Der Bot liefert (noch) keine Schutz-Werte.'
+        : 'Grenzen laut Einstellungen – aktuelle Werte nach dem Start.');
+      return;
     }
-    if (mIdx === cells) push('┃', 'm');
-    flush();
-    return out;
-  }
-  function zbarHTML(v, range, half) {
-    if (!isNum(v)) return '<span class="e">' + '·'.repeat(half) + '</span><span class="c">│</span><span class="e">' + '·'.repeat(half) + '</span>';
-    var n = Math.round(clamp(Math.abs(v) / range, 0, 1) * half);
-    var left = v < 0 ? '·'.repeat(half - n) + '<span class="n">' + '█'.repeat(n) + '</span>' : '·'.repeat(half);
-    var right = v > 0 ? '<span class="p">' + '█'.repeat(n) + '</span>' + '·'.repeat(half - n) : '·'.repeat(half);
-    return left + '<span class="c">│</span>' + right;
-  }
-  function renderSignals() {
-    var s = snap(), sc = s.scores || null, m = s.market || null;
-    var min = sc ? toNum(sc.min_score) : null;
-    var narrow = window.innerWidth < 1281;
-    var cells = narrow ? 17 : 20;
-    GKEYS.forEach(function (k) {
-      var v = sc ? toNum(sc[k]) : null;
-      setHTML('g-' + k, gaugeHTML(v, min, cells));
-      setText('g-' + k + '-v', v === null ? '—' : fmt(v, 2));
-      var row = $('g-' + k).parentNode;
-      row.classList.toggle('ready', v !== null && min !== null && v >= min && v > 0);
-    });
-    setText('s-title-r', min === null ? 'MIN —' : 'MIN ┃ ' + fmt(min, 2));
-    var bl = '';
-    if (!sc) bl = S.snap && S.snap.status === 'RUNNING' ? 'Sammle Marktdaten …' : 'Keine Signaldaten – Bot läuft nicht';
-    else if (sc.blocked) bl = '<span class="warn">■ GESPERRT: ' + esc(sc.blocked) + '</span>';
-    else bl = '✓ BEREIT – warte auf Signal über der Markierung';
-    setHTML('g-blocked', bl.indexOf('<span') === 0 ? bl : esc(bl));
-    var half = narrow ? 6 : 8;
-    var z = [['z-mom', m && m.mom_z, 3], ['z-bb', m && m.bb_z, 3], ['z-flow', m && m.flow, 1], ['z-spread', m && m.spread_z, 3]];
-    z.forEach(function (x) {
-      var v = toNum(x[1]);
-      setHTML(x[0], zbarHTML(v, x[2], half));
-      var vEl = $(x[0] + '-v');
-      setText(vEl, v === null ? '—' : fmtSigned(v, 2));
-    });
-    setText('s-atr', m && isNum(m.atr) ? fmt(m.atr, 2) : '—');
-    var er = m ? toNum(m.er) : null;
-    setText('s-er', er === null ? '—' : fmt(er, 2) + (er >= 0.45 ? ' ↗' : er <= 0.3 ? ' ↔' : ''));
-  }
-
-  function renderStats() {
-    var s = snap(), st = s.stats || null;
-    var cur = currency();
-    function g(k) { return st ? toNum(st[k]) : null; }
-    var trades = g('trades'), wins = g('wins'), losses = g('losses');
-    setText('st-trades', trades === null ? '—' : fmt(trades, 0));
-    setText('st-wl', wins === null && losses === null ? '—' : fmt(wins || 0, 0) + ' / ' + fmt(losses || 0, 0));
-    var wr = null;
-    if (trades && wins !== null) wr = wins / trades * 100;
-    else if (g('winrate') !== null) wr = g('winrate') <= 1 && !(trades > 0) ? g('winrate') * 100 : g('winrate');
-    setText('st-winrate', wr === null ? '—' : fmt(wr, 0) + ' %');
-    var pf = g('profit_factor');
-    setText('st-pf', pf !== null ? fmt(pf, 2) : (wins && !losses ? '∞' : '—'));
-    var net = g('net');
-    setText('st-net', net === null ? '—' : fmtSigned(net, 2) + (cur ? ' ' + cur : ''));
-    signCls('st-net', net);
-    setText('st-signals', g('signals') === null ? '—' : fmt(g('signals'), 0));
-    setText('st-best', g('best') === null ? '—' : fmtSigned(g('best'), 2));
-    signCls('st-best', g('best'));
-    setText('st-worst', g('worst') === null ? '—' : fmtSigned(g('worst'), 2));
-    signCls('st-worst', g('worst'));
-    setText('st-ticks', g('ticks') === null ? '—' : fmt(g('ticks'), 0));
-    setText('st-rate', g('tick_rate') === null ? '—' : fmt(g('tick_rate'), 1));
-    function ms(v) { return v === null || v <= 0 ? '—' : fmt(v, v < 100 ? 1 : 0) + ' MS'; }
-    setText('st-lat-last', ms(g('latency_last_ms')));
-    setText('st-lat-avg', ms(g('latency_avg_ms')));
-    setText('st-lat-min', ms(g('latency_min_ms')));
-    var sk = st ? obj(st.skipped) : {};
-    var keys = Object.keys(sk).filter(function (k) { return isNum(sk[k]) && sk[k] > 0; }).sort(function (a, b) { return sk[b] - sk[a]; });
-    setHTML('st-skips', keys.length ? 'AUSGELASSEN: ' + keys.slice(0, 4).map(function (k) { return esc(k) + ' <b>' + fmt(sk[k], 0) + '</b>'; }).join(' · ') : '');
-    $('st-skips').title = keys.map(function (k) { return k + ': ' + sk[k]; }).join('\n');
-    var up = toNum(s.uptime_sec);
-    setText('st-title-r', up === null ? '—' : 'LAUFZEIT ' + fmtUptime(up));
+    /* Risiko je Trade */
+    var lm = lotModeOf(g.lot_mode || s.lot_mode);
+    var rp = toNum(g.risk_pct), re = toNum(g.risk_eur), rm = toNum(g.risk_mult);
+    var risk;
+    if (lm === 'max') risk = '<span class="down txt" title="Maximale Margin ist sehr riskant – empfohlen: Risiko pro Trade">Max. Margin – riskant</span>' +
+      (re !== null ? ' <span class="down">≈ ' + esc(fmt(re, 2) + cur) + '</span>' : '');
+    else if (lm === 'fix') risk = '<span class="txt">Feste Lot-Größe</span>' + (re !== null ? ' <span class="dim">≈ ' + esc(fmt(re, 2) + cur) + '</span>' : '');
+    else risk = (rp !== null ? esc(fmt(rp, 1)) + ' %' : '—') + (re !== null ? ' <span class="dim">≈ ' + esc(fmt(re, 2) + cur) + '</span>' : '');
+    if (rm !== null && rm < 0.999 && lm !== 'max') risk += rm <= 0 ? ' <span class="down txt">· gesperrt</span>' : ' <span class="warn">· ×' + esc(fmt(rm, 1)) + '</span>';
+    setHTML('g-risk', risk);
+    $('g-risk').title = rm !== null && rm < 0.999 ? 'Risiko wegen der Nachrichtenlage reduziert (Faktor ' + fmt(rm, 2) + ').' : '';
+    /* Zähler */
+    var th = toNum(g.trades_hour), mh = toNum(g.max_trades_hour), td = toNum(g.trades_today), md = toNum(g.max_trades_day);
+    meter('g-m-hour', th, mh, (th === null ? '—' : fmt(th, 0)) + ' / ' + (mh === null ? '—' : fmt(mh, 0)));
+    meter('g-m-day', td, md, (td === null ? '—' : fmt(td, 0)) + ' / ' + (md === null ? '—' : fmt(md, 0)));
+    var dl = toNum(g.daily_loss), dll = toNum(g.daily_loss_limit);
+    meter('g-m-loss', dl, dll, (dl === null ? '—' : fmt(dl, dl >= 100 ? 0 : 2)) + ' / ' + (dll === null || dll <= 0 ? 'aus' : fmt(dll, dll % 1 && dll < 100 ? 2 : 0) + cur), 'loss');
+    /* Verlustserie */
+    var ls = toNum(g.loss_streak), lp = toNum(g.loss_streak_pause);
+    var stEl = $('g-streak');
+    setHTML(stEl, ls === null ? '—' : '<span class="' + (ls > 0 ? 'down' : '') + '">' + esc(fmt(ls, 0)) + '</span>' +
+      (lp !== null && lp > 0 ? '<span class="dim"> / ' + esc(fmt(lp, 0)) + '</span>' : ''));
+    $('g-streak-tile').title = 'Verluste in Folge' + (lp !== null && lp > 0 ? ' – ab ' + fmt(lp, 0) + ' macht der Bot eine Pause' : '') +
+      (isNum(g.day_stop_streak) ? ', ab ' + fmt(g.day_stop_streak, 0) + ' ist für heute Schluss.' : '.');
+    /* Trend */
+    var t = obj(g.trend);
+    setHTML('g-trend', trendHTML('M5', t.m5) + trendHTML('M15', t.m15) + (g.trend_filter === false ? ' <span class="faint">aus</span>' : ''));
+    /* Sperre / Pause */
+    var bu = parseTime(g.blocked_until), br = str(g.block_reason);
+    if (bu && bu.getTime() < Date.now() - 2000 && !g.day_stopped) { bu = null; br = ''; }   /* abgelaufene Sperre nicht mehr anzeigen */
+    var blk = $('g-block');
+    if (g.day_stopped || bu || br) {
+      var head;
+      if (g.day_stopped) head = '<b>Schluss für heute</b>';
+      else if (bu) {
+        var left = (bu.getTime() - Date.now()) / 1000;
+        head = '<b>Pause bis ' + esc(fmtWhen(bu)) + '</b> · ' + esc(fmtLeft(left));
+      } else head = '<b>Handel gesperrt</b>';
+      setHTML(blk, head + (br ? '<span class="sub">' + esc(br) + '</span>' : ''));
+      show(blk, true);
+    } else show(blk, false);
+    /* Entscheidung */
+    var rows = [];
+    var blocked = !!(g.day_stopped || bu || br);
+    if (g.pending && !blocked) rows.push('<div class="row" title="' + esc('Prüft gerade: ' + g.pending) + '"><b>Prüft gerade:</b> ' + esc(g.pending) + '</div>');
+    else if (g.last_decision && !blocked) rows.push('<div class="row" title="' + esc('Letzte Entscheidung: ' + g.last_decision) + '"><b>Zuletzt:</b> ' + esc(g.last_decision) + '</div>');
+    var dec = $('g-decision');
+    show(dec, rows.length > 0);
+    setHTML(dec, rows.join(''));
   }
 
   function renderPositions() {
-    var s = snap(), d = digits(), ps = arr(s.positions).filter(Boolean);
+    var s = snap(), d = digits(), ps = arr(s.positions).filter(Boolean), cur = curSfx();
     var html;
     if (!ps.length) {
-      html = '<tr class="empty"><td colspan="10">— KEINE OFFENEN POSITIONEN —</td></tr>';
+      html = '<tr class="empty"><td colspan="9">Keine offenen Positionen</td></tr>';
     } else {
       html = ps.map(function (p) {
         var side = String(p.side || '').toUpperCase();
         var buy = side === 'BUY';
         var pr = toNum(p.profit);
         function px(v) { v = toNum(v); return v === null || v === 0 ? '—' : fmt(v, d); }
-        return '<tr>' +
-          '<td class="c-opt dim">#' + esc(p.ticket != null ? p.ticket : '—') + '</td>' +
-          '<td class="' + (buy ? 'side-buy' : 'side-sell') + '">' + (buy ? '▲ ' : side === 'SELL' ? '▼ ' : '') + esc(side || '—') + '</td>' +
-          '<td class="r">' + esc(fmt(p.volume, 2)) + '</td>' +
-          '<td class="r">' + esc(px(p.price_open)) + '</td>' +
-          '<td class="r hi c-opt2">' + esc(px(p.price_current)) + '</td>' +
-          '<td class="r down">' + esc(px(p.sl)) + '</td>' +
-          '<td class="r up">' + esc(px(p.tp)) + '</td>' +
-          '<td class="r pl ' + (pr > 0 ? 'up' : pr < 0 ? 'down' : '') + '">' + esc(fmtSigned(pr, 2)) + '</td>' +
-          '<td class="c-opt2">' + esc(p.model || '—') + (p.bot === false ? '<span class="tag">EXTERN</span>' : '') + '</td>' +
-          '<td class="r c-opt dim">' + esc(fmtDur(p.age_sec)) + '</td></tr>';
+        return '<tr title="Ticket #' + esc(p.ticket != null ? p.ticket : '—') + '">' +
+          '<td><span class="side ' + (buy ? 'buy' : 'sell') + '">' + (buy ? '▲ KAUF' : side === 'SELL' ? '▼ VERKAUF' : esc(side || '—')) + '</span></td>' +
+          '<td class="r num c-opt3">' + esc(fmt(p.volume, 2)) + '</td>' +
+          '<td class="r num">' + esc(px(p.price_open)) + '</td>' +
+          '<td class="r num c-opt2">' + esc(px(p.price_current)) + '</td>' +
+          '<td class="r num down">' + esc(px(p.sl)) + '</td>' +
+          '<td class="r num up">' + esc(px(p.tp)) + '</td>' +
+          '<td class="r num ' + (pr > 0 ? 'up' : pr < 0 ? 'down' : '') + '">' + esc(fmtSigned(pr, 2)) + '</td>' +
+          '<td class="c-opt">' + esc(p.model || '—') + (p.bot === false ? '<span class="ext">extern</span>' : '') + '</td>' +
+          '<td class="r num c-opt2 dim">' + esc(fmtDur(p.age_sec)) + '</td></tr>';
       }).join('');
     }
     setHTML('pos-body', html);
     var tot = ps.reduce(function (a, p) { var v = toNum(p.profit); return a + (v || 0); }, 0);
-    setText('pos-title-r', ps.length ? ps.length + ' · ' + fmtSigned(tot, 2) + curSfx() : '0');
+    var tEl = $('pos-title-r');
+    setText(tEl, ps.length ? ps.length + ' offen · ' + fmtSigned(tot, 2) + cur : '');
+    signCls(tEl, ps.length ? tot : null);
   }
 
   function renderJournal() {
-    var s = snap(), cl = arr(s.closed).filter(Boolean), d = digits();
-    var key = cl.length + '|' + cl.slice(0, 50).map(function (c) { return c.ticket + ':' + c.profit + ':' + c.closed; }).join(',');
+    var s = snap(), cl = arr(s.closed).filter(Boolean), st = objOrNull(s.stats), cur = curSfx();
+    /* Kennzahlen im Kopf */
+    var trades = st ? toNum(st.trades) : null, wins = st ? toNum(st.wins) : null, losses = st ? toNum(st.losses) : null;
+    if (trades === null && cl.length) trades = cl.length;
+    var wr = null;
+    if (trades && wins !== null) wr = wins / trades * 100;
+    var pf = st ? toNum(st.profit_factor) : null, net = st ? toNum(st.net) : null;
+    var line = '';
+    if (trades !== null) {
+      line = '<span><b>' + esc(fmt(trades, 0)) + '</b> Trades</span>' +
+        (wr !== null ? '<span><b>' + esc(fmt(wr, 0)) + ' %</b> Treffer</span>' : '') +
+        '<span class="st-opt">PF <b>' + esc(pf !== null ? fmt(pf, 2) : (wins && !losses ? '∞' : '—')) + '</b></span>' +
+        (net !== null ? '<span>Netto <b class="' + (net > 0 ? 'up' : net < 0 ? 'down' : '') + '">' + esc(fmtSigned(net, 2) + cur) + '</b></span>' : '');
+    }
+    setHTML('st-line', line);
+
+    var key = cl.length + '|' + cl.slice(0, 60).map(function (c) { return c.ticket + ':' + c.profit + ':' + c.closed; }).join(',');
     var body = $('j-body');
     if (body._key === key) return;
     body._key = key;
+    var d = digits();
     var seen = S.seenClosed;
     var nowSeen = {};
     var html;
     if (!cl.length) {
-      html = '<tr class="empty"><td colspan="6">— NOCH KEINE TRADES —</td></tr>';
+      html = '<tr class="empty"><td colspan="6">Noch keine abgeschlossenen Trades</td></tr>';
     } else {
-      html = cl.slice(0, 50).map(function (c) {
+      html = cl.slice(0, 60).map(function (c) {
         var side = String(c.side || '').toUpperCase(), buy = side === 'BUY';
         var pr = toNum(c.profit);
         var id = String(c.ticket) + '|' + c.closed;
@@ -1636,18 +1789,238 @@
         var tip = '#' + (c.ticket != null ? c.ticket : '—') + ' · ' + fmt(c.volume, 2) + ' Lot · ' + fmt(c.entry, d) + ' → ' + fmt(c.exit, d) +
           '\nGeöffnet ' + fmtClock(c.opened, true) + ' · Geschlossen ' + fmtClock(c.closed, true) + ' · Dauer ' + fmtDur(c.duration_sec);
         return '<tr' + (isNew ? ' class="new"' : '') + ' title="' + esc(tip) + '">' +
-          '<td class="dim">' + esc(fmtClock(c.closed, false)) + '</td>' +
-          '<td class="' + (buy ? 'side-buy' : 'side-sell') + '">' + (buy ? '▲' : side === 'SELL' ? '▼' : '') + esc(side || '—') + '</td>' +
+          '<td class="num dim">' + esc(fmtClock(c.closed, false)) + '</td>' +
+          '<td><span class="side ' + (buy ? 'buy' : 'sell') + '">' + (buy ? '▲ KAUF' : side === 'SELL' ? '▼ VERKAUF' : esc(side || '—')) + '</span></td>' +
           '<td>' + esc(c.model || '—') + '</td>' +
-          '<td class="dim">' + esc(c.reason || '—') + '</td>' +
-          '<td class="r c-opt dim">' + esc(fmtDur(c.duration_sec)) + '</td>' +
-          '<td class="r pl ' + (pr > 0 ? 'up' : pr < 0 ? 'down' : '') + '">' + esc(fmtSigned(pr, 2)) + '</td></tr>';
+          '<td class="reason">' + esc(c.reason || '—') + '</td>' +
+          '<td class="r num c-opt dim">' + esc(fmtDur(c.duration_sec)) + '</td>' +
+          '<td class="r num ' + (pr > 0 ? 'up' : pr < 0 ? 'down' : '') + '">' + esc(fmtSigned(pr, 2)) + '</td></tr>';
       }).join('');
     }
     S.seenClosed = nowSeen;
     setHTML(body, html);
-    var wins = cl.filter(function (c) { return toNum(c.profit) > 0; }).length;
-    setText('j-title-r', cl.length ? cl.length + ' · ' + wins + ' ✓' : '0');
+  }
+
+  /* ───── News ───── */
+  function newsLevel(n) {
+    if (!n) return null;
+    if (n.enabled === false) return 'OFF';
+    var l = str(n.level).toUpperCase();
+    return LEVELS[l] ? l : null;
+  }
+  function renderNewsPill(n) {
+    var lv = newsLevel(n), pill = $('h-news');
+    var txt, cls;
+    if (!S.connected || !n) { txt = '—'; cls = 'lv-none'; }
+    else if (lv === 'OFF') { txt = 'aus'; cls = 'lv-none'; }
+    else if (lv) { txt = LEVELS[lv][0]; cls = LEVELS[lv][1]; }
+    else { txt = '—'; cls = 'lv-none'; }
+    setText('h-news-txt', txt);
+    setCls(pill, 'pill news-pill ' + cls);
+    pill.title = n && n.reason ? 'News: ' + n.reason : 'Nachrichtenlage';
+  }
+  function eventRow(ev, nowMs) {
+    ev = obj(ev);
+    var d = parseTime(ev.time);
+    var sec = d ? (d.getTime() - nowMs) / 1000 : (isNum(ev.minutes) ? ev.minutes * 60 : null);
+    var high = str(ev.impact).toLowerCase() === 'high';
+    var title = ev.title_de || ev.title || 'Termin';
+    var cls = (high ? 'high' : 'medium') + (ev.active ? ' active' : '') + (sec !== null && sec < 0 ? ' past' : '');
+    var tip = title + (ev.title_de && ev.title && ev.title_de !== ev.title ? ' (' + ev.title + ')' : '') +
+      (ev.country ? ' · ' + ev.country : '') + (high ? ' · hohe Wirkung' : ' · mittlere Wirkung') +
+      (ev.forecast ? '\nPrognose: ' + ev.forecast : '') + (ev.previous ? (ev.forecast ? ' · ' : '\n') + 'Vorher: ' + ev.previous : '');
+    var inTxt = sec === null ? '' : (sec < 0 && ev.active ? 'seit ' + minutesText(Math.max(1, Math.floor(-sec / 60))) : fmtIn(sec));
+    return '<li class="' + cls + '" title="' + esc(tip) + '"><span class="t">' + esc(d ? fmtWhen(d) : '—') + '</span><i class="imp"></i>' +
+      '<span class="ttl">' + esc(title) + '</span><span class="in">' + esc(inTxt) + '</span></li>';
+  }
+  function headlineKey(list) {
+    return list.map(function (h) { h = obj(h); return (h.id || h.time + h.title) + ':' + h.impact + ':' + h.bias; }).join('|');
+  }
+  function headlineHTML(h, nowMs) {
+    h = obj(h);
+    var d = parseTime(h.time);
+    var trump = /trump/i.test(str(h.source));
+    var imp = str(h.impact).toLowerCase();
+    var b = toNum(h.bias);
+    var fresh = d && nowMs - d.getTime() < 10 * 60000;
+    var tags = arr(h.tags).slice(0, 2).map(String).join(' · ');
+    var link = safeLink(h.link);
+    var biasHTML = b > 0 ? '<span class="bias up" title="eher positiv für Gold">▲ Gold</span>'
+      : b < 0 ? '<span class="bias down" title="eher negativ für Gold">▼ Gold</span>' : '';
+    var inner = '<div class="hl-meta"><span class="src' + (trump ? ' trump' : '') + '">' + (trump ? 'Trump' : 'FJ') + '</span>' +
+      '<span class="t">' + esc(d ? fmtWhen(d) : '—') + '</span>' +
+      '<i class="imp ' + esc(imp) + '" title="' + (imp === 'high' ? 'hohe Wirkung' : imp === 'medium' ? 'mittlere Wirkung' : 'geringe Wirkung') + '"></i>' +
+      (tags ? '<span class="tg">' + esc(tags) + '</span>' : '') + biasHTML + '</div>' +
+      '<div class="hl-title">' + esc(h.title || '') + '</div>';
+    var cls = 'hl ' + (imp === 'high' ? 'high' : imp === 'medium' ? 'medium' : 'low') + (fresh ? ' fresh' : '');
+    var tip = (h.title || '') + (link ? '\n\nKlicken öffnet die Meldung im Browser.' : '');
+    return '<li>' + (link ? '<a class="' + cls + '" href="' + esc(link) + '" target="_blank" rel="noopener noreferrer" title="' + esc(tip) + '">' + inner + '</a>'
+      : '<div class="' + cls + '" title="' + esc(tip) + '">' + inner + '</div>') + '</li>';
+  }
+  function renderNews() {
+    var s = snap(), n = objOrNull(s.news), nowMs = Date.now();
+    renderNewsPill(n);
+    var lv = newsLevel(n);
+    var box = $('n-level');
+    var name, cls, reason, until = '';
+    if (!S.connected) { name = '—'; cls = 'lv-none'; reason = 'Keine Verbindung zum Bot.'; }
+    else if (!n) {
+      name = 'Keine Daten'; cls = 'lv-none';
+      reason = s.status === 'STOPPED' || !s.status ? 'Die Nachrichtenlage wird geprüft, sobald der Bot läuft.' : 'Noch keine Nachrichtendaten.';
+    } else if (lv === 'OFF') { name = 'Aus'; cls = 'lv-off'; reason = 'Die News-Prüfung ist ausgeschaltet (Einstellungen → News).'; }
+    else {
+      var L = LEVELS[lv] || ['—', 'lv-none'];
+      name = L[0]; cls = L[1];
+      reason = n.reason || (lv === 'NORMAL' ? 'Keine wichtigen Nachrichten – normaler Handel.' : '');
+      var ud = lv !== 'NORMAL' ? parseTime(n.until) : null;
+      if (ud && ud.getTime() > nowMs) until = 'bis ' + fmtWhen(ud) + ' · ' + fmtLeft((ud.getTime() - nowMs) / 1000);
+    }
+    setCls(box, 'n-level ' + cls);
+    toggle('p-news', 'is-off', !n || lv === 'OFF');
+    setText('n-lv-name', name);
+    setText('n-lv-until', until);
+    setText('n-lv-reason', reason);
+    $('n-lv-reason').title = reason;
+    var more = n && lv && lv !== 'OFF' ? arr(n.reasons).map(String).filter(function (r) { return r && r !== n.reason; }).slice(0, 1) : [];
+    show('n-lv-more', more.length > 0);
+    setHTML('n-lv-more', more.map(function (r) { return '<li title="' + esc(r) + '">' + esc(r) + '</li>'; }).join(''));
+
+    /* Gold-Tendenz */
+    var b = n && lv !== 'OFF' ? toNum(n.bias) : null;
+    var fill = $('n-bias-fill'), bt = $('n-bias-txt');
+    if (b === null) {
+      fill.style.left = '50%'; fill.style.width = '0';
+      setText(bt, '—');
+      setCls(bt, '');
+      setCls(fill, 'bias-fill');
+    } else {
+      b = clamp(b, -1, 1);
+      var w = Math.abs(b) * 50;
+      fill.style.left = (b >= 0 ? 50 : 50 - w) + '%';
+      fill.style.width = w + '%';
+      setCls(fill, 'bias-fill' + (b > 0.001 ? ' up' : b < -0.001 ? ' down' : ''));
+      var btxt = n.bias_text || (Math.abs(b) < 0.15 ? 'neutral für Gold' : (Math.abs(b) >= 0.5 ? 'deutlich ' : 'leicht ') + (b > 0 ? 'positiv' : 'negativ') + ' für Gold');
+      btxt = btxt.replace(/\s*für Gold\s*$/i, '');
+      setText(bt, btxt.charAt(0).toUpperCase() + btxt.slice(1) + ' (' + fmtSigned(b, 2) + ')');
+      bt.title = n.bias_text || '';
+      setCls(bt, Math.abs(b) >= 0.15 ? (b > 0 ? 'up' : 'down') : '');
+    }
+
+    /* Termine */
+    var srcs = n ? obj(n.sources) : {};
+    var evs = n && lv !== 'OFF' ? arr(n.upcoming).filter(Boolean) : [];
+    var evHTML;
+    if (!n || lv === 'OFF') evHTML = '<li class="n-empty">—</li>';
+    else if (!evs.length) {
+      var cal = obj(srcs.calendar);
+      evHTML = '<li class="n-empty">' + (cal.enabled === false ? 'Wirtschaftskalender ausgeschaltet.' : 'Keine wichtigen US-Termine in den nächsten 36 Std.') + '</li>';
+    } else {
+      var nShow = S.evAll ? 8 : 3;
+      evHTML = evs.slice(0, nShow).map(function (ev) { return eventRow(ev, nowMs); }).join('') +
+        (evs.length > 3 ? '<li class="more"><button type="button" class="link-btn" data-ev-more="1">' +
+          (S.evAll ? 'Weniger anzeigen' : '+ ' + (Math.min(evs.length, 8) - 3) + ' weitere Termine') + '</button></li>' : '');
+    }
+    setHTML('n-events', evHTML);
+
+    /* Schlagzeilen (nur neu aufbauen, wenn sich die Liste ändert; Uhrzeiten sind absolut) */
+    var hl = n && lv !== 'OFF' ? arr(n.headlines).filter(Boolean).slice(0, 40) : [];
+    var list = $('n-heads');
+    var minuteKey = Math.floor(nowMs / 60000);
+    var hk = (n ? 'n' : 'x') + (lv || '') + '|' + headlineKey(hl) + '|' + minuteKey;
+    if (list._key !== hk) {
+      list._key = hk;
+      var st = list.scrollTop;
+      if (!n || lv === 'OFF') list.innerHTML = '<li class="n-empty">—</li>';
+      else if (!hl.length) list.innerHTML = '<li class="n-empty">Noch keine Schlagzeilen.</li>';
+      else list.innerHTML = hl.map(function (h) { return headlineHTML(h, nowMs); }).join('');
+      list.scrollTop = st;
+    }
+    setText('n-hl-count', hl.length ? String(hl.length) : '');
+
+    /* Quellen */
+    var srcHTML = '';
+    if (n) {
+      [['calendar', 'Kalender'], ['headlines', 'FJ'], ['trump', 'Trump']].forEach(function (k) {
+        var q = objOrNull(srcs[k[0]]);
+        if (!q) return;
+        var state = str(q.state) || (q.enabled === false ? 'off' : q.ok ? 'ok' : 'error');
+        var c = q.enabled === false || state === 'off' ? 'off' : state === 'ok' || (q.ok && state !== 'error') ? 'ok' : state === 'cached' || state === 'loading' ? 'warn' : 'error';
+        var upd = parseTime(q.updated);
+        var tip = (q.label || k[1]) + ': ' + (c === 'off' ? 'ausgeschaltet' : c === 'ok' ? 'aktuell' + (upd ? ', Stand ' + fmtClock(q.updated, false) : '') : (q.error || 'nicht erreichbar') + (upd ? ' (letzter Abruf ' + fmtClock(q.updated, false) + ')' : ''));
+        srcHTML += '<span class="src-dot ' + c + '" title="' + esc(tip) + '"><i></i>' + esc(k[1]) + '</span>';
+      });
+    }
+    setHTML('n-sources', srcHTML);
+    if (n && n.note) setText('n-note', n.note);
+  }
+
+  /* ───── Signal-Qualität ───── */
+  var MODELS = [['Breakout', 'bo'], ['Reversion', 'mr']];
+  function renderSignal() {
+    var s = snap(), sc = objOrNull(s.scores), g = objOrNull(s.guard);
+    var q = g ? arr(g.quality).filter(Boolean) : [];
+    var min = sc ? toNum(sc.min_score) : null;
+    var classic = (g && g.strategy === 'breakout') || s.strategy === 'breakout';
+    setText('s-min', min === null ? '' : 'Mindest-Score ' + fmt(min, 2));
+    function scoreRow(dir, v) {
+      var ready = v !== null && min !== null && v >= min && v > 0;
+      return '<div class="qm-sc' + (ready ? ' ready' : '') + '" title="' + (dir === 'up' ? 'Kauf-Signal' : 'Verkauf-Signal') +
+        (v !== null ? ': ' + fmt(v, 2) : '') + (min !== null ? ' (nötig ' + fmt(min, 2) + ')' : '') + '">' +
+        '<i class="' + dir + '">' + (dir === 'up' ? '▲' : '▼') + '</i>' +
+        '<span class="sc-bar"><i class="sc-fill" style="width:' + (v === null ? 0 : clamp(v, 0, 1) * 100).toFixed(1) + '%"></i>' +
+        (min !== null ? '<i class="sc-min" style="left:' + (clamp(min, 0, 1) * 100).toFixed(1) + '%"></i>' : '') + '</span>' +
+        '<span class="sc-v">' + (v === null ? '—' : esc(fmt(v, 2))) + '</span></div>';
+    }
+    var html;
+    if (classic && !sc && !q.length) {
+      html = '<div class="q-empty">Klassischer Modus – Qualitätskontrolle und Modell-Werte gibt es nur im adaptiven Modus.</div>';
+    } else {
+      html = MODELS.map(function (md) {
+        var m = q.filter(function (x) { return str(x.model).toLowerCase() === md[0].toLowerCase(); })[0] || null;
+        var n = m ? toNum(m.n) : null, need = m ? toNum(m.need) : null, wr = m ? toNum(m.winrate) : null, ex = m ? toNum(m.expectancy_r) : null;
+        if (wr !== null && wr <= 1) wr *= 100;
+        var learning = !!m && need !== null && need > 0 && n !== null && n < need;
+        var full = m && m.status ? String(m.status) : '';
+        var status = !m ? (g ? 'Prüfung aus' : '—') : learning ? 'Lernt noch · ' + fmt(n, 0) + '/' + fmt(need, 0)
+          : /^gesperrt/i.test(full) || (!m.live && !full) ? 'Gesperrt' : /aus/i.test(full) && m.live ? 'Ohne Prüfung' : m.live ? 'Freigegeben' : 'Gesperrt';
+        var tip = md[0] + ': ' + (full || status) + (n !== null ? '\nSchattentrades: ' + fmt(n, 0) + (need ? ' (nötig ' + fmt(need, 0) + ')' : '') : '') +
+          '\nTreffer = Anteil gewonnener Schattentrades, Ø R = durchschnittliches Ergebnis im Verhältnis zum Risiko.';
+        var live = m ? !!m.live : null;
+        var v1 = sc ? toNum(sc[md[1] + '_long']) : null, v2 = sc ? toNum(sc[md[1] + '_short']) : null;
+        return '<div class="qm" title="' + esc(tip) + '"><div class="qm-top"><span class="qm-name">' + md[0] + '</span>' +
+          (live === null ? '' : '<span class="qm-live' + (live ? ' yes' : '') + '">' + (live ? 'Live' : 'Nur Test') + '</span>') + '</div>' +
+          '<div class="qm-status">' + esc(status) + '</div>' +
+          (learning ? '<div class="bar"><i style="width:' + clamp(n / need * 100, 0, 100).toFixed(0) + '%"></i></div>' : '') +
+          '<div class="qm-stats"><span>Treffer <b>' + (wr === null ? '—' : esc(fmt(wr, 0)) + ' %') + '</b></span>' +
+          '<span>Ø <b>' + (ex === null ? '—' : esc(fmtSigned(ex, 2)) + ' R') + '</b></span></div>' +
+          '<div class="qm-div"></div>' + scoreRow('up', v1) + scoreRow('down', v2) + '</div>';
+      }).join('');
+    }
+    setHTML('s-models', html);
+
+    var stEl = $('s-state'), txt, cls = 's-state';
+    if (!sc) {
+      txt = classic ? '' : s.status === 'RUNNING' || s.status === 'PAUSED' ? 'Sammle Marktdaten …' : 'Keine Signaldaten – der Bot läuft nicht.';
+    } else if (sc.blocked) { txt = 'Gesperrt: ' + sc.blocked; cls += ' blocked'; }
+    else { txt = 'Bereit – ein Balken muss die Markierung erreichen.'; cls += ' ready'; }
+    setText(stEl, txt);
+    setCls(stEl, cls);
+    show(stEl, !!txt);
+
+    var st = objOrNull(s.stats), foot = [];
+    var sk = st ? obj(st.skipped) : {};
+    var keys = Object.keys(sk).filter(function (k) { return isNum(sk[k]) && sk[k] > 0; }).sort(function (a, b) { return sk[b] - sk[a]; });
+    if (keys.length) foot.push('Ausgelassen: ' + keys.slice(0, 4).map(function (k) { return esc(k) + ' <b>' + esc(fmt(sk[k], 0)) + '</b>'; }).join(' · '));
+    var fEl = $('s-foot');
+    setHTML(fEl, foot.map(function (x) { return '<div>' + x + '</div>'; }).join(''));
+    fEl.title = keys.length ? 'Nicht gehandelte Signale und warum:\n' + keys.map(function (k) { return k + ': ' + sk[k]; }).join('\n') : '';
+  }
+
+  function renderLogStat() {
+    var st = obj(snap().stats), parts = [];
+    if (isNum(st.tick_rate) && st.tick_rate > 0) parts.push(fmt(st.tick_rate, 1) + ' Ticks/s');
+    if (isNum(st.latency_avg_ms) && st.latency_avg_ms > 0) parts.push('Latenz Ø ' + fmt(st.latency_avg_ms, st.latency_avg_ms < 100 ? 1 : 0) + ' ms');
+    setText('log-stat', parts.join(' · '));
   }
 
   var lastTitle = 0;
@@ -1656,23 +2029,25 @@
     if (now - lastTitle < 1000) return;
     lastTitle = now;
     var s = snap(), tk = s.tick;
-    var st = STATUS[s.status] ? STATUS[s.status][0] : (S.connected ? '' : 'OFFLINE');
+    var st = STATUS[s.status] ? STATUS[s.status][0] : (S.connected ? '' : 'Offline');
     var px = tk && isNum(tk.bid) ? fmt(tk.bid, digits()) + ' · ' : '';
-    var t = px + (st ? st + ' – ' : '') + 'GOLD SCALPER';
+    var t = px + (st ? st + ' – ' : '') + 'Gold Scalper';
     if (document.title !== t) document.title = t;
   }
 
-  /* ───────────────────────── Log-Konsole ───────────────────────── */
-  var logBox = $('log'), logCursor = $('log-cursor'), logFollow = true, LOG_MAX = 200;
+  /* ───────────────────────── Protokoll ───────────────────────── */
+  var logBox = $('log'), logFollow = true, LOG_MAX = 300, logBar = $('logbar');
   var LV = { DEBUG: 'DBG', INFO: 'INF', WARNING: 'WRN', WARN: 'WRN', ERROR: 'ERR', CRITICAL: 'CRT' };
+  function logTs(rec) {
+    var d = parseTime(rec.ts);
+    return d ? pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds()) : (typeof rec.ts === 'string' ? rec.ts.slice(11, 19) : '--:--:--');
+  }
   function logLine(rec) {
     rec = obj(rec);
     var lvl = String(rec.level || 'INFO').toUpperCase();
     var div = document.createElement('div');
     div.className = 'll lv-' + lvl.toLowerCase();
-    var d = parseTime(rec.ts);
-    var ts = d ? pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds()) : (typeof rec.ts === 'string' ? rec.ts.slice(11, 19) : '--:--:--');
-    var a = document.createElement('span'); a.className = 'ts'; a.textContent = ts;
+    var a = document.createElement('span'); a.className = 'ts'; a.textContent = logTs(rec);
     var b = document.createElement('span'); b.className = 'lv'; b.textContent = LV[lvl] || lvl.slice(0, 3);
     var c = document.createElement('span'); c.className = 'nm'; c.textContent = String(rec.name || '').split('.').pop();
     var e = document.createElement('span'); e.className = 'msg'; e.textContent = rec.msg == null ? '' : String(rec.msg);
@@ -1680,16 +2055,23 @@
     if (rec.ts) div.title = String(rec.ts);
     return div;
   }
+  function setLogLast(rec) {
+    var el = $('log-last');
+    if (!rec) { el.innerHTML = ''; return; }
+    rec = obj(rec);
+    var lvl = String(rec.level || 'INFO').toLowerCase();
+    el.innerHTML = '<span class="lv-' + esc(lvl) + '">' + esc(logTs(rec)) + '  ' + esc(rec.msg == null ? '' : String(rec.msg)) + '</span>';
+    el.title = rec.msg == null ? '' : String(rec.msg);
+  }
   function addLogs(recs, replace) {
-    if (replace) {
-      while (logBox.firstChild && logBox.firstChild !== logCursor) logBox.removeChild(logBox.firstChild);
-    }
+    if (replace) logBox.innerHTML = '';
     var frag = document.createDocumentFragment();
     recs.slice(-LOG_MAX).forEach(function (r) { frag.appendChild(logLine(r)); });
-    logBox.insertBefore(frag, logCursor);
-    var n = logBox.children.length - 1;
-    while (n > LOG_MAX) { logBox.removeChild(logBox.firstChild); n--; }
-    if (logFollow) logBox.scrollTop = logBox.scrollHeight;
+    logBox.appendChild(frag);
+    while (logBox.children.length > LOG_MAX) logBox.removeChild(logBox.firstChild);
+    if (recs.length) setLogLast(recs[recs.length - 1]);
+    else if (replace) setLogLast(null);
+    if (logFollow && !logBar.classList.contains('collapsed')) logBox.scrollTop = logBox.scrollHeight;
   }
   var logIntent = 0;
   ['wheel', 'mousedown', 'touchstart', 'keydown'].forEach(function (ev) {
@@ -1700,11 +2082,18 @@
     if (atBottom) logFollow = true;
     else if (Date.now() - logIntent < 1500) logFollow = false;
     else if (logFollow) logBox.scrollTop = logBox.scrollHeight;
-    $('log-live').hidden = logFollow;
+    $('log-live').hidden = logFollow || logBar.classList.contains('collapsed');
   });
-  if (window.ResizeObserver) {
-    new ResizeObserver(function () { if (logFollow) logBox.scrollTop = logBox.scrollHeight; }).observe(logBox);
+  function setLogOpen(open, save) {
+    logBar.classList.toggle('collapsed', !open);
+    $('log-toggle').setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) { logFollow = true; logBox.scrollTop = logBox.scrollHeight; }
+    $('log-live').hidden = true;
+    if (save) { try { localStorage.setItem('gs-log', open ? '1' : '0'); } catch (e) { /* egal */ } }
+    chartDirty = true;
   }
+  $('log-toggle').addEventListener('click', function () { setLogOpen(logBar.classList.contains('collapsed'), true); });
+  $('log-last').addEventListener('click', function () { setLogOpen(true, true); });
   $('log-live').addEventListener('click', function (e) {
     e.stopPropagation();
     logFollow = true;
@@ -1714,15 +2103,76 @@
   $('log-clear').addEventListener('click', function (e) {
     e.stopPropagation();
     addLogs([], true);
-    Sound.play('click');
   });
+  (function () { var o = false; try { o = localStorage.getItem('gs-log') === '1'; } catch (e) { /* egal */ } setLogOpen(o, false); })();
 
   /* ───────────────────────── Chart (Canvas) ───────────────────────── */
-  var chartDirty = true;
-  var cvChart = $('chart'), cvEq = $('eqchart');
+  var chartDirty = true, chartQueued = false, lastChartSig = '';
+  var cvChart = $('chart');
+  try { var cm = localStorage.getItem('gs-chart'); if (cm === 'equity') S.chartMode = 'equity'; } catch (e) { /* egal */ }
+  function setChartMode(mode) {
+    S.chartMode = mode === 'equity' ? 'equity' : 'price';
+    document.querySelectorAll('#ch-mode button').forEach(function (b) {
+      var on = b.getAttribute('data-mode') === S.chartMode;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    cvChart.setAttribute('aria-label', S.chartMode === 'equity' ? 'Kontoverlauf (Equity)' : 'Kurschart');
+    try { localStorage.setItem('gs-chart', S.chartMode); } catch (e) { /* egal */ }
+    chartDirty = true;
+    scheduleChart();
+  }
+  document.querySelectorAll('#ch-mode button').forEach(function (b) {
+    b.addEventListener('click', function () { setChartMode(b.getAttribute('data-mode')); });
+  });
+  setChartMode(S.chartMode);
+
+  function histSignature(h) {
+    var p = h.prices, e = h.equity, m = h.markers;
+    var lp = p.length ? p[p.length - 1] : null, le = e.length ? e[e.length - 1] : null, lm = m.length ? m[m.length - 1] : null;
+    return [p.length, lp && lp[0], lp && lp[1], e.length, le && le[0], le && le[1], m.length, lm && lm.t, lm && lm.kind, lm && lm.profit].join(',');
+  }
+  function setHistory(h) {
+    h = obj(h);
+    S.hist = { prices: arr(h.prices), equity: arr(h.equity), markers: arr(h.markers) };
+    var sig = histSignature(S.hist);
+    if (sig !== S.histSig) { S.histSig = sig; S.histVer++; scheduleChart(); }
+  }
+  function chartSig() {
+    var s = snap(), parts = [S.chartMode, S.histVer, S.connected ? 1 : 0, s.status, document.documentElement.getAttribute('data-theme')];
+    if (S.chartMode === 'price') {
+      var tk = s.tick || {}, m = s.market || {};
+      parts.push(tk.bid, tk.ask, m.hi, m.lo, digits());
+      arr(s.positions).forEach(function (p) { if (p) parts.push(p.ticket, p.price_open, p.sl, p.tp, p.side); });
+    }
+    return parts.join('|');
+  }
+  function scheduleChart() {
+    if (chartQueued) return;
+    chartQueued = true;
+    requestAnimationFrame(function () {
+      chartQueued = false;
+      if (document.hidden) { chartDirty = true; return; }
+      var sig = chartSig();
+      if (!chartDirty && sig === lastChartSig) return;
+      chartDirty = false;
+      lastChartSig = sig;
+      try { if (S.chartMode === 'equity') drawEquity(); else drawPrice(); }
+      catch (e) { /* Zeichnen darf nie die App stoppen */ if (window.console) console.warn(e); }
+    });
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) { chartDirty = true; requestRender(); }
+  });
+  if (window.ResizeObserver) {
+    new ResizeObserver(function () { chartDirty = true; scheduleChart(); }).observe($('chart-wrap'));
+  }
+  window.addEventListener('resize', function () { chartDirty = true; requestRender(); });
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(function () { colors = null; chartDirty = true; scheduleChart(); });
+
   function fitCanvas(cv) {
     var r = cv.getBoundingClientRect();
-    var dpr = Math.min(window.devicePixelRatio || 1, 3);
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
     var w = Math.max(1, Math.round(r.width)), h = Math.max(1, Math.round(r.height));
     var W = Math.round(w * dpr), H = Math.round(h * dpr);
     if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
@@ -1741,46 +2191,122 @@
     return arr(list).filter(function (p) { return Array.isArray(p) && isNum(p[0]) && isNum(p[1]); });
   }
   function rgba(rgb, a) { return 'rgba(' + rgb + ',' + a + ')'; }
-  function tagBox(ctx, C, x, y, text, fill, ink, font) {
-    ctx.font = font;
-    var tw = ctx.measureText(text).width;
-    var h = 17;
-    ctx.fillStyle = fill;
+  function roundRect(ctx, x, y, w, h, r) {
     ctx.beginPath();
-    ctx.moveTo(x - 6, y);
-    ctx.lineTo(x, y - h / 2);
-    ctx.lineTo(x + tw + 8, y - h / 2);
-    ctx.lineTo(x + tw + 8, y + h / 2);
-    ctx.lineTo(x, y + h / 2);
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
     ctx.closePath();
+  }
+  function axisTag(ctx, C, x, y, text, fill, ink) {
+    ctx.font = '600 11px ' + C.mono;
+    var tw = ctx.measureText(text).width, h = 19;
+    ctx.fillStyle = fill;
+    roundRect(ctx, x, y - h / 2, tw + 12, h, 5);
     ctx.fill();
     ctx.fillStyle = ink;
-    ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
-    ctx.fillText(text, x + 3, y + 1);
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, x + 6, y + 0.5);
   }
   function tri(ctx, x, y, up, size) {
     ctx.beginPath();
-    if (up) { ctx.moveTo(x, y - size); ctx.lineTo(x - size, y + size * 0.8); ctx.lineTo(x + size, y + size * 0.8); }
-    else { ctx.moveTo(x, y + size); ctx.lineTo(x - size, y - size * 0.8); ctx.lineTo(x + size, y - size * 0.8); }
+    if (up) { ctx.moveTo(x, y - size); ctx.lineTo(x - size, y + size * 0.75); ctx.lineTo(x + size, y + size * 0.75); }
+    else { ctx.moveTo(x, y + size); ctx.lineTo(x - size, y - size * 0.75); ctx.lineTo(x + size, y - size * 0.75); }
     ctx.closePath();
-    ctx.fill();
+  }
+  function centerMsg(ctx, C, x, y, title, sub, plate) {
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    if (plate) {
+      ctx.font = '600 14px ' + C.font;
+      var w1 = ctx.measureText(title).width;
+      ctx.font = '400 12.5px ' + C.font;
+      var w2 = sub ? ctx.measureText(sub).width : 0;
+      var bw = Math.max(w1, w2) + 36, bh = sub ? 60 : 38;
+      ctx.fillStyle = C.card;
+      roundRect(ctx, x - bw / 2, y - bh / 2, bw, bh, 10);
+      ctx.fill();
+      ctx.strokeStyle = C.line2;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+    ctx.font = '600 14px ' + C.font;
+    ctx.fillStyle = C.fg;
+    ctx.fillText(title, x, y - (sub ? 10 : 0));
+    if (sub) {
+      ctx.font = '400 12.5px ' + C.font;
+      ctx.fillStyle = C.fg2;
+      ctx.fillText(sub, x, y + 12);
+    }
+  }
+  function lineThrough(ctx, pts, X, Y) {
+    ctx.beginPath();
+    for (var i = 0; i < pts.length; i++) { var px = X(pts[i][0]), py = Y(pts[i][1]); if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py); }
+  }
+  /* Y-Achse: Gitterlinien + Beschriftungen (verdeckte Werte auslassen) */
+  function yGrid(ctx, C, lo, hi, Y, padL, pw, decMax, tags, x0) {
+    var step = niceStep((hi - lo) / 5);
+    var sd = clamp(-Math.floor(Math.log10(step) + 1e-9), 0, decMax);
+    if (step * Math.pow(10, sd) % 1 > 1e-6 && sd < decMax) sd++;
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = C.line;
+    var labels = [];
+    for (var v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) {
+      var y = Math.round(Y(v)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
+      labels.push({ y: y, text: fmt(v, sd) });
+    }
+    return function drawLabels() {
+      ctx.font = '400 11px ' + C.mono;
+      ctx.fillStyle = C.fg2;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      labels.forEach(function (l) {
+        for (var k = 0; k < tags.length; k++) if (Math.abs(tags[k].y - l.y) < 15) return;
+        ctx.fillText(l.text, x0, l.y);
+      });
+    };
+  }
+  function xTimes(ctx, C, t0, t1, X, y, padL, pw, everySec, withDate) {
+    ctx.font = '400 11px ' + C.font;
+    ctx.fillStyle = C.fg2;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+    var lastX = -1e9;
+    for (var t = Math.ceil(t0 / everySec) * everySec; t <= t1; t += everySec) {
+      var x = X(t);
+      if (x < padL + 18 || x > padL + pw - 18 || x - lastX < 56) continue;
+      var d = new Date(t * 1000);
+      ctx.fillText(withDate ? pad2(d.getDate()) + '.' + pad2(d.getMonth() + 1) + '. ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes())
+        : pad2(d.getHours()) + ':' + pad2(d.getMinutes()), x, y);
+      lastX = x;
+    }
+  }
+  function spreadTags(tags, top, bottom) {
+    tags.sort(function (a, b) { return a.y - b.y; });
+    for (var i = 1; i < tags.length; i++) if (tags[i].y - tags[i - 1].y < 21) tags[i].y = tags[i - 1].y + 21;
+    for (var j = tags.length - 1; j >= 0; j--) {
+      if (tags[j].y > bottom) tags[j].y = bottom;
+      if (j < tags.length - 1 && tags[j + 1].y - tags[j].y < 21) tags[j].y = tags[j + 1].y - 21;
+      if (tags[j].y < top) tags[j].y = top;
+    }
   }
 
-  function drawChart() {
+  function drawPrice() {
     if (!cvChart || cvChart.offsetParent === null) return;
     var g = fitCanvas(cvChart), ctx = g.ctx, w = g.w, h = g.h;
-    if (w < 60 || h < 50) return;
-    var C = getColors(), d = digits(), crt = document.body.classList.contains('crt');
-    var F = function (px) { return px + 'px ' + C.font; };
-    var padL = 6, padR = 88, padT = 10, padB = 22;
+    if (w < 80 || h < 60) return;
+    var C = getColors(), d = digits();
+    var padL = 6, padR = 84, padT = 10, padB = 24;
     var pw = w - padL - padR, ph = h - padT - padB;
     var s = snap(), tk = s.tick;
     var pts = validPts(S.hist.prices);
     var nowS = Date.now() / 1000;
     /* Nur echte Live-Kurse als „live“ zeichnen – sonst (gestoppt, Fehler, keine Verbindung) gedimmt mit Hinweis */
-    var liveFeed = S.connected && !!(tk && isNum(tk.bid) && isNum(tk.ask)) &&
-      ['RUNNING', 'PAUSED', 'HALTED'].indexOf(s.status) >= 0;
+    var liveFeed = S.connected && !!(tk && isNum(tk.bid) && isNum(tk.ask)) && ['RUNNING', 'PAUSED', 'HALTED'].indexOf(s.status) >= 0;
     var lastHistT = pts.length ? pts[pts.length - 1][0] : null;
     if (liveFeed) {
       var live = (tk.bid + tk.ask) / 2;
@@ -1790,29 +2316,20 @@
     }
     var tEnd = pts.length ? pts[pts.length - 1][0] : nowS;
     pts = pts.filter(function (p) { return p[0] >= tEnd - 901; });
-    /* Zeitfenster: max. 15 min; solange erst wenig Historie da ist (frisch gestartet), wächst es
-       ab 3 min mit – sonst klebte die Kurve als schmaler Strich am rechten Rand. */
+    /* Zeitfenster max. 15 min; bei wenig Historie wächst es ab 3 min mit */
     var win = 900;
     if (pts.length) win = clamp(Math.ceil((tEnd - pts[0][0]) / 60) * 60, 180, 900);
-    var t0 = tEnd - win;
-    var winMin = Math.round(win / 60);
-    setText('ch-title', 'CHART · MID · ' + winMin + ' MIN');
-
-    function X(t) { return padL + (t - t0) / win * pw; }
-    // Rahmen der Plotfläche
-    ctx.strokeStyle = rgba(C.fgRgb, 0.18);
-    ctx.lineWidth = 1;
-    ctx.strokeRect(padL + 0.5, padT + 0.5, pw, ph);
+    var t0 = tEnd - win, winMin = Math.round(win / 60);
+    function X(tt) { return padL + (tt - t0) / win * pw; }
 
     if (pts.length < 2) {
-      ctx.font = F(26);
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillStyle = (Math.floor(Date.now() / 600) % 2) ? C.fgDim : C.fg;
-      ctx.fillText(S.connected ? 'WARTE AUF KURSDATEN …' : 'KEINE VERBINDUNG', padL + pw / 2, padT + ph / 2 - 8);
-      ctx.font = F(18);
-      ctx.fillStyle = C.fgDim;
-      ctx.fillText(S.snap && S.snap.status === 'STOPPED' ? 'Bot starten mit F5 (oder ⌥5)' : '', padL + pw / 2, padT + ph / 2 + 18);
+      ctx.strokeStyle = C.line;
+      ctx.lineWidth = 1;
+      for (var gy = 1; gy <= 4; gy++) { var yy = Math.round(padT + ph * gy / 5) + 0.5; ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(padL + pw, yy); ctx.stroke(); }
+      var st0 = s.status;
+      centerMsg(ctx, C, padL + pw / 2, padT + ph / 2, S.connected ? 'Warte auf Kursdaten …' : 'Keine Verbindung',
+        S.connected && (st0 === 'STOPPED' || st0 === 'ERROR') ? 'Starte den Bot, um Live-Kurse zu sehen.' : '');
+      setText('ch-title-r', S.connected ? 'Mittelkurs · ' + winMin + ' Min' : '');
       return;
     }
 
@@ -1833,104 +2350,81 @@
     });
     var minSpan = Math.pow(10, -d) * 40;
     if (hi - lo < minSpan) { var c = (hi + lo) / 2; hi = c + minSpan / 2; lo = c - minSpan / 2; }
-    var padY = (hi - lo) * 0.07;
+    var padY = (hi - lo) * 0.08;
     hi += padY; lo -= padY;
     function Y(v) { return padT + (hi - v) / (hi - lo) * ph; }
 
-    // Gitter horizontal
-    var step = niceStep((hi - lo) / 6);
-    var sd = clamp(-Math.floor(Math.log10(step) + 1e-9), 0, d);
-    if (step * Math.pow(10, sd) % 1 > 1e-6 && sd < d) sd++;
-    ctx.font = F(17);
-    ctx.textBaseline = 'middle';
-    ctx.textAlign = 'left';
-    ctx.setLineDash([2, 4]);
-    /* Achsenbeschriftung erst nach den Preisschildern zeichnen (verdeckte Werte auslassen) */
-    var axisLabels = [];
-    for (var v = Math.ceil(lo / step) * step; v <= hi; v += step) {
-      var y = Math.round(Y(v)) + 0.5;
-      ctx.strokeStyle = rgba(C.fgRgb, 0.13);
-      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
-      axisLabels.push({ y: y, text: fmt(v, sd) });
-    }
-    // Gitter vertikal (Minuten)
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'alphabetic';
-    for (var tm = Math.ceil(t0 / 60) * 60; tm <= tEnd; tm += 60) {
-      var x = Math.round(X(tm)) + 0.5;
-      var major = winMin <= 6 || Math.round(tm / 60) % 3 === 0;
-      ctx.strokeStyle = rgba(C.fgRgb, major ? 0.12 : 0.05);
-      ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + ph); ctx.stroke();
-      if (major && x > padL + 20 && x < padL + pw - 20) {
-        var dt = new Date(tm * 1000);
-        ctx.fillStyle = C.fgDim;
-        ctx.fillText(pad2(dt.getHours()) + ':' + pad2(dt.getMinutes()), x, h - 5);
-      }
-    }
-    ctx.setLineDash([]);
-
-    // Hoch/Tief des Breakout-Fensters
     var tags = [];
-    if (mhi !== null && mhi <= hi && mhi >= lo) hlLine(mhi, 'HOCH');
-    if (mlo !== null && mlo <= hi && mlo >= lo) hlLine(mlo, 'TIEF');
+    var drawYLabels = yGrid(ctx, C, lo, hi, Y, padL, pw, d, tags, padL + pw + 10);
+    xTimes(ctx, C, t0, tEnd, X, h - 6, padL, pw, winMin <= 6 ? 60 : 180, false);
+
+    /* Hoch/Tief des Ausbruchs-Fensters */
     function hlLine(v, label) {
       var y = Math.round(Y(v)) + 0.5;
-      ctx.strokeStyle = rgba(C.warnRgb, 0.55);
-      ctx.setLineDash([6, 5]);
+      ctx.strokeStyle = C.fg3;
+      ctx.setLineDash([3, 4]);
+      ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
       ctx.setLineDash([]);
-      ctx.font = F(15);
-      ctx.fillStyle = rgba(C.warnRgb, 0.8);
-      ctx.textAlign = 'left';
-      ctx.textBaseline = label === 'HOCH' ? 'bottom' : 'top';
-      ctx.fillText(label + ' ' + fmt(v, d), padL + 6, label === 'HOCH' ? y - 2 : y + 3);
+      return function () {
+        ctx.font = '500 10.5px ' + C.font;
+        var lw = ctx.measureText(label).width + 10, ly = label === 'Hoch' ? y - 17 : y + 3;
+        ctx.fillStyle = C.card;
+        roundRect(ctx, padL + 4, ly, lw, 14, 4);
+        ctx.fill();
+        ctx.fillStyle = C.fg2;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, padL + 9, ly + 7.5);
+      };
     }
+    var hlLabels = [];
+    if (mhi !== null && mhi <= hi && mhi >= lo) hlLabels.push(hlLine(mhi, 'Hoch'));
+    if (mlo !== null && mlo <= hi && mlo >= lo) hlLabels.push(hlLine(mlo, 'Tief'));
 
-    // Fläche unter der Kurve
+    /* Fläche + Linie (grün = gestiegen, rot = gefallen) */
+    var first = pts[0][1], last = pts[pts.length - 1];
+    var rising = last[1] >= first;
+    var lc = !liveFeed ? C.fg3 : rising ? C.up : C.down, lrgb = !liveFeed ? hexRgb(C.fg3) : rising ? C.upRgb : C.downRgb;
     var grad = ctx.createLinearGradient(0, padT, 0, padT + ph);
-    grad.addColorStop(0, rgba(C.fgRgb, 0.20));
-    grad.addColorStop(1, rgba(C.fgRgb, 0.0));
-    ctx.beginPath();
-    pts.forEach(function (p, i) { var px = X(p[0]), py = Y(p[1]); if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py); });
-    ctx.lineTo(X(pts[pts.length - 1][0]), padT + ph);
+    grad.addColorStop(0, rgba(lrgb, 0.18));
+    grad.addColorStop(1, rgba(lrgb, 0));
+    lineThrough(ctx, pts, X, Y);
+    ctx.lineTo(X(last[0]), padT + ph);
     ctx.lineTo(X(pts[0][0]), padT + ph);
     ctx.closePath();
     ctx.fillStyle = grad;
     ctx.fill();
-    // Kurslinie mit Phosphor-Glühen
-    ctx.beginPath();
-    pts.forEach(function (p, i) { var px = X(p[0]), py = Y(p[1]); if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py); });
+    lineThrough(ctx, pts, X, Y);
     ctx.lineJoin = 'round';
-    ctx.strokeStyle = C.fg;
-    ctx.lineWidth = 1.7;
-    if (crt) { ctx.shadowColor = rgba(C.fgRgb, 0.9); ctx.shadowBlur = 9; }
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = lc;
+    ctx.lineWidth = 1.6;
     ctx.stroke();
-    ctx.shadowBlur = 0;
 
-    // Offene Positionen: Einstieg / SL / TP
-    var tagFont = F(16);
+    hlLabels.forEach(function (f) { f(); });
+
+    /* Offene Positionen: Einstieg / SL / TP */
     poss.forEach(function (p) {
       var buy = String(p.side || '').toUpperCase() === 'BUY';
       var lines = [
-        [toNum(p.price_open), C.fgHi, C.ink, [], (buy ? '▲ ' : '▼ ') + fmt(p.price_open, d)],
-        [toNum(p.sl), C.down, '#fff', [7, 5], 'SL ' + fmt(p.sl, d)],
-        [toNum(p.tp), C.up, C.ink, [7, 5], 'TP ' + fmt(p.tp, d)]
+        [toNum(p.price_open), C.fg2, C.bg, [], (buy ? '▲ ' : '▼ ') + fmt(p.price_open, d)],
+        [toNum(p.sl), C.down, C.onAccent, [5, 4], 'SL ' + fmt(p.sl, d)],
+        [toNum(p.tp), C.up, C.onAccent, [5, 4], 'TP ' + fmt(p.tp, d)]
       ];
       lines.forEach(function (L) {
         if (L[0] === null || L[0] <= 0) return;
         var y = Math.round(Y(L[0])) + 0.5;
         ctx.strokeStyle = L[1];
-        ctx.globalAlpha = 0.85;
-        ctx.lineWidth = 1.2;
+        ctx.lineWidth = 1;
         ctx.setLineDash(L[3]);
         ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
         ctx.setLineDash([]);
-        ctx.globalAlpha = 1;
         tags.push({ y: y, text: L[4], fill: L[1], ink: L[2] });
       });
     });
 
-    // Trade-Marker (über den Positionslinien)
+    /* Trade-Marker */
     arr(S.hist.markers).forEach(function (mkr) {
       if (!mkr || !isNum(mkr.t) || mkr.t < t0 || mkr.t > tEnd + 5) return;
       var price = toNum(mkr.price);
@@ -1944,322 +2438,158 @@
       var buy = String(mkr.side || '').toUpperCase() === 'BUY';
       if (mkr.kind === 'close') {
         var pr = toNum(mkr.profit);
-        var col = pr > 0 ? C.up : pr < 0 ? C.down : C.fgHi;
-        ctx.fillStyle = col;
-        ctx.save(); ctx.translate(mx, my); ctx.rotate(Math.PI / 4); ctx.fillRect(-4.5, -4.5, 9, 9); ctx.restore();
-        ctx.strokeStyle = C.bg; ctx.lineWidth = 1;
+        var col = pr > 0 ? C.up : pr < 0 ? C.down : C.fg2;
+        ctx.beginPath(); ctx.arc(mx, my, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = col; ctx.fill();
+        ctx.lineWidth = 2; ctx.strokeStyle = C.card; ctx.stroke();
         if (pr !== null) {
           var plTxt = fmtSigned(pr, 2);
-          ctx.font = F(15);
+          ctx.font = '600 10.5px ' + C.mono;
+          var plW = ctx.measureText(plTxt).width + 10;
+          var ly = my - 20;
+          if (ly < padT + 2) ly = my + 9;
+          ctx.fillStyle = C.card;
+          roundRect(ctx, mx - plW / 2, ly, plW, 16, 4);
+          ctx.fill();
+          ctx.lineWidth = 1; ctx.strokeStyle = col; ctx.stroke();
+          ctx.fillStyle = pr > 0 ? C.upInk : pr < 0 ? C.downInk : C.fg2;
           ctx.textAlign = 'center';
-          ctx.textBaseline = 'bottom';
-          /* dunkles Schild hinter dem Ergebnis, damit es über Kurslinie/Positionslinien lesbar bleibt */
-          var plW = ctx.measureText(plTxt).width + 6;
-          ctx.globalAlpha = 0.8;
-          ctx.fillStyle = C.bg || '#000';
-          ctx.fillRect(mx - plW / 2, my - 23, plW, 15);
-          ctx.globalAlpha = 1;
-          ctx.fillStyle = col;
-          ctx.fillText(plTxt, mx, my - 8);
+          ctx.textBaseline = 'middle';
+          ctx.fillText(plTxt, mx, ly + 8.5);
         }
       } else {
         ctx.fillStyle = buy ? C.up : C.down;
-        if (crt) { ctx.shadowColor = buy ? C.up : C.down; ctx.shadowBlur = 8; }
-        tri(ctx, mx, buy ? my + 11 : my - 11, buy, 7);
-        ctx.shadowBlur = 0;
+        tri(ctx, mx, buy ? my + 12 : my - 12, buy, 6);
+        ctx.fill();
+        ctx.lineWidth = 1.5; ctx.strokeStyle = C.card; ctx.stroke();
       }
     });
 
-    // Letzter Kurs
-    var last = pts[pts.length - 1];
-    var lx = X(last[0]), ly = Y(last[1]);
-    ctx.strokeStyle = rgba(C.fgRgb, 0.45);
-    ctx.setLineDash([1, 3]);
-    ctx.beginPath(); ctx.moveTo(lx, ly); ctx.lineTo(padL + pw, ly); ctx.stroke();
+    /* Letzter Kurs */
+    var lx = X(last[0]), ly2 = Y(last[1]);
+    ctx.strokeStyle = rgba(lrgb, 0.6);
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 3]);
+    ctx.beginPath(); ctx.moveTo(lx, Math.round(ly2) + 0.5); ctx.lineTo(padL + pw, Math.round(ly2) + 0.5); ctx.stroke();
     ctx.setLineDash([]);
-    var pulse = liveFeed ? 2.5 + 1.5 * Math.abs(Math.sin(Date.now() / 300)) : 2.5;
-    ctx.fillStyle = liveFeed ? C.fgHi : C.fgDim;
-    if (crt && liveFeed) { ctx.shadowColor = C.fg; ctx.shadowBlur = 12; }
-    ctx.beginPath(); ctx.arc(lx, ly, pulse, 0, Math.PI * 2); ctx.fill();
-    ctx.shadowBlur = 0;
-    tags.push({ y: ly, text: fmt(last[1], d), fill: C.fg, ink: C.ink, main: true });
+    ctx.beginPath(); ctx.arc(lx, ly2, 3.5, 0, Math.PI * 2);
+    ctx.fillStyle = lc; ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = C.card; ctx.stroke();
+    tags.push({ y: ly2, text: fmt(last[1], d), fill: liveFeed ? lc : C.line2, ink: liveFeed ? C.onAccent : C.fg2, main: true });
 
-    // Preisschilder rechts (Überlappung vermeiden)
-    tags.sort(function (a, b) { return a.y - b.y; });
-    for (var i = 1; i < tags.length; i++) if (tags[i].y - tags[i - 1].y < 18) tags[i].y = tags[i - 1].y + 18;
-    for (var j = tags.length - 1; j >= 0; j--) {
-      if (tags[j].y > padT + ph) tags[j].y = padT + ph;
-      if (j < tags.length - 1 && tags[j + 1].y - tags[j].y < 18) tags[j].y = tags[j + 1].y - 18;
-    }
-    ctx.font = F(17);
-    ctx.textBaseline = 'middle';
-    ctx.textAlign = 'left';
-    ctx.fillStyle = C.fgDim;
-    axisLabels.forEach(function (al) {
-      for (var k = 0; k < tags.length; k++) if (Math.abs(tags[k].y - al.y) < 16) return;
-      ctx.fillText(al.text, padL + pw + 8, al.y + 1);
-    });
-    tags.forEach(function (tg) { tagBox(ctx, C, padL + pw + 7, tg.y, tg.text, tg.fill, tg.ink, tagFont); });
+    spreadTags(tags, padT + 9, padT + ph);
+    drawYLabels();
+    tags.forEach(function (tg) { axisTag(ctx, C, padL + pw + 4, tg.y, tg.text, tg.fill, tg.ink); });
 
-    // Spanne der Daten oben links
-    ctx.font = F(16);
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'top';
-    ctx.fillStyle = C.fgDim;
-    var first = pts[0][1];
-    setText('ch-title-r', 'H ' + fmt(dataHi, d) + ' · T ' + fmt(dataLo, d) + ' · Δ ' + fmtSigned(last[1] - first, d));
+    var rgK = m.regime ? String(m.regime).toUpperCase() : '';
+    setText('ch-title-r', (rgK ? (REGIMES[rgK] || rgK) + '  ·  ' : '') + 'H ' + fmt(dataHi, d) + '  ·  T ' + fmt(dataLo, d) + '  ·  ' + winMin + ' Min');
+    $('ch-title-r').title = 'Marktphase, Hoch/Tief im Fenster' + (isNum(m.atr) ? '\nATR (1 Min): ' + fmt(m.atr, 2) : '') + (isNum(m.er) ? ' · Effizienz: ' + fmt(m.er, 2) : '') +
+      (mhi !== null && mlo !== null ? '\nAusbruchs-Fenster: ' + fmt(mlo, d) + ' – ' + fmt(mhi, d) : '');
 
     if (!liveFeed) {
-      // Alte Kurse nicht als live ausgeben: Plotfläche abdunkeln + Hinweis mit Datenstand
-      ctx.save();
-      ctx.globalAlpha = 0.62;
-      ctx.fillStyle = C.bg;
-      ctx.fillRect(padL + 1, padT + 1, pw - 2, ph - 2);
-      ctx.restore();
+      /* Alte Kurse nicht als live ausgeben: Plotfläche abdecken + Hinweis mit Datenstand */
+      ctx.fillStyle = rgba(C.cardRgb, 0.55);
+      ctx.fillRect(0, 0, padL + pw + 1, padT + ph + 1);
       var st = s.status;
-      var why = !S.connected ? 'keine Verbindung zum Bot' : st === 'STOPPED' ? 'Bot gestoppt – F5 = Start'
-        : st === 'ERROR' ? 'Verbindungsfehler – siehe Log' : st === 'STARTING' ? 'Bot startet …' : 'keine aktuellen Kurse';
+      var why = !S.connected ? 'Keine Verbindung zum Bot' : st === 'STOPPED' ? 'Der Bot ist gestoppt – „Start“ drücken'
+        : st === 'ERROR' ? 'Verbindungsfehler – siehe Protokoll' : st === 'STARTING' ? 'Der Bot startet …' : 'Keine aktuellen Kurse';
       var stand = '';
-      if (lastHistT) { var ld = new Date(lastHistT * 1000); stand = ' · STAND ' + pad2(ld.getHours()) + ':' + pad2(ld.getMinutes()); }
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.font = F(26);
-      ctx.fillStyle = C.warn;
-      ctx.fillText('KEINE LIVE-KURSE' + stand, padL + pw / 2, padT + ph / 2 - 10);
-      ctx.font = F(18);
-      ctx.fillStyle = C.fgDim;
-      ctx.fillText(why, padL + pw / 2, padT + ph / 2 + 16);
+      if (lastHistT) { var ld = new Date(lastHistT * 1000); stand = ' · Stand ' + pad2(ld.getHours()) + ':' + pad2(ld.getMinutes()); }
+      centerMsg(ctx, C, padL + pw / 2, padT + ph / 2, 'Keine Live-Kurse' + stand, why, true);
     }
   }
 
   function drawEquity() {
-    if (!cvEq || cvEq.offsetParent === null) return;
-    var g = fitCanvas(cvEq), ctx = g.ctx, w = g.w, h = g.h;
-    if (w < 60 || h < 20) return;
-    var C = getColors(), crt = document.body.classList.contains('crt');
-    var F = function (px) { return px + 'px ' + C.font; };
+    if (!cvChart || cvChart.offsetParent === null) return;
+    var g = fitCanvas(cvChart), ctx = g.ctx, w = g.w, h = g.h;
+    if (w < 80 || h < 60) return;
+    var C = getColors();
     var pts = validPts(S.hist.equity);
-    var padL = 6, padR = 88, padT = 16, padB = 4;
+    var padL = 6, padR = 84, padT = 10, padB = 24;
     var pw = w - padL - padR, ph = h - padT - padB;
-    ctx.font = F(16);
-    ctx.textBaseline = 'top';
-    ctx.textAlign = 'left';
-    ctx.fillStyle = C.fgDim;
-    ctx.fillText('EQUITY-KURVE', padL + 2, 1);
     if (pts.length < 2) {
-      ctx.textAlign = 'center';
-      ctx.fillText('noch keine Daten', padL + pw / 2, padT + ph / 2 - 8);
+      ctx.strokeStyle = C.line;
+      ctx.lineWidth = 1;
+      for (var gy = 1; gy <= 4; gy++) { var yy = Math.round(padT + ph * gy / 5) + 0.5; ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(padL + pw, yy); ctx.stroke(); }
+      centerMsg(ctx, C, padL + pw / 2, padT + ph / 2, 'Noch kein Kontoverlauf', 'Die Equity wird alle 10 Sekunden aufgezeichnet, solange der Bot läuft.');
+      setText('ch-title-r', '');
       return;
     }
-    // auf Pixelbreite verdichten
-    var step = Math.max(1, Math.floor(pts.length / Math.max(50, pw)));
+    /* auf Pixelbreite verdichten */
+    var step = Math.max(1, Math.floor(pts.length / Math.max(60, pw)));
     var dp = [];
     for (var i = 0; i < pts.length; i += step) dp.push(pts[i]);
     if (dp[dp.length - 1] !== pts[pts.length - 1]) dp.push(pts[pts.length - 1]);
     var t0 = dp[0][0], t1 = dp[dp.length - 1][0];
     var lo = Infinity, hi = -Infinity;
     dp.forEach(function (p) { lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); });
+    var dLo = lo, dHi = hi;
     if (hi - lo < 1) { var c = (hi + lo) / 2; hi = c + 0.5; lo = c - 0.5; }
+    var py = (hi - lo) * 0.08;
+    hi += py; lo -= py;
     function X(t) { return padL + (t1 === t0 ? pw : (t - t0) / (t1 - t0) * pw); }
     function Y(v) { return padT + (hi - v) / (hi - lo) * ph; }
-    var up = dp[dp.length - 1][1] >= dp[0][1];
-    var rgb = up ? C.upRgb : C.downRgb;
+    var tags = [];
+    var drawYLabels = yGrid(ctx, C, lo, hi, Y, padL, pw, 2, tags, padL + pw + 10);
+    var span = t1 - t0;
+    var every = span > 2 * 86400 ? 21600 : span > 6 * 3600 ? 3600 : span > 3600 ? 900 : span > 900 ? 300 : 60;
+    xTimes(ctx, C, t0, t1, X, h - 6, padL, pw, every, span > 86400);
+    var upTrend = dp[dp.length - 1][1] >= dp[0][1];
+    var lc = upTrend ? C.up : C.down, rgb = upTrend ? C.upRgb : C.downRgb;
     var grad = ctx.createLinearGradient(0, padT, 0, padT + ph);
-    grad.addColorStop(0, rgba(rgb, 0.22));
+    grad.addColorStop(0, rgba(rgb, 0.18));
     grad.addColorStop(1, rgba(rgb, 0));
-    ctx.beginPath();
-    dp.forEach(function (p, i) { if (i) ctx.lineTo(X(p[0]), Y(p[1])); else ctx.moveTo(X(p[0]), Y(p[1])); });
+    lineThrough(ctx, dp, X, Y);
     ctx.lineTo(X(t1), padT + ph); ctx.lineTo(X(t0), padT + ph); ctx.closePath();
     ctx.fillStyle = grad;
     ctx.fill();
-    ctx.beginPath();
-    dp.forEach(function (p, i) { if (i) ctx.lineTo(X(p[0]), Y(p[1])); else ctx.moveTo(X(p[0]), Y(p[1])); });
-    ctx.strokeStyle = rgba(rgb, 0.95);
-    ctx.lineWidth = 1.4;
-    if (crt) { ctx.shadowColor = rgba(rgb, 0.8); ctx.shadowBlur = 6; }
+    lineThrough(ctx, dp, X, Y);
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = lc;
+    ctx.lineWidth = 1.6;
     ctx.stroke();
-    ctx.shadowBlur = 0;
     var lastV = dp[dp.length - 1][1];
-    tagBox(ctx, C, padL + pw + 7, clamp(Y(lastV), padT + 8, padT + ph - 8), fmt(lastV, 2), up ? C.up : C.down, up ? C.ink : '#fff', F(16));
-    ctx.font = F(14);
-    ctx.textAlign = 'right';
-    ctx.fillStyle = C.fgDim;
-    ctx.textBaseline = 'top';
-    var span = t1 - t0;
-    var spanTxt = span >= 86400 ? fmt(span / 86400, 1) + ' TAGE' : span >= 3600 ? fmt(span / 3600, 1) + ' STD' : fmt(span / 60, 0) + ' MIN';
-    ctx.fillText('MAX ' + fmt(hi, 2) + ' · MIN ' + fmt(lo, 2) + ' · ' + spanTxt, padL + pw - 2, 1);
+    ctx.beginPath(); ctx.arc(X(t1), Y(lastV), 3.5, 0, Math.PI * 2);
+    ctx.fillStyle = lc; ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = C.card; ctx.stroke();
+    tags.push({ y: Y(lastV), text: fmt(lastV, 2), fill: lc, ink: C.onAccent });
+    spreadTags(tags, padT + 9, padT + ph);
+    drawYLabels();
+    tags.forEach(function (tg) { axisTag(ctx, C, padL + pw + 4, tg.y, tg.text, tg.fill, tg.ink); });
+    var spanTxt = span >= 86400 ? fmt(span / 86400, 1) + ' Tage' : span >= 3600 ? fmt(span / 3600, 1) + ' Std' : fmt(span / 60, 0) + ' Min';
+    var chg = dp[dp.length - 1][1] - dp[0][1];
+    setText('ch-title-r', 'Max ' + fmt(dHi, 2) + '  ·  Min ' + fmt(dLo, 2) + '  ·  ' + fmtSigned(chg, 2) + curSfx() + '  ·  ' + spanTxt);
   }
-
-  function chartLoop() {
-    if (!document.hidden && (chartDirty || (S.snap && S.snap.tick))) {
-      chartDirty = false;
-      try { drawChart(); drawEquity(); } catch (e) { /* Zeichnen darf nie die App stoppen */ if (window.console) console.warn(e); }
-    }
-  }
-  setInterval(chartLoop, 250);
-  if (window.ResizeObserver) {
-    var ro = new ResizeObserver(function () { chartDirty = true; requestAnimationFrame(chartLoop); });
-    ro.observe($('chart-wrap'));
-    ro.observe($('eq-wrap'));
-  }
-  window.addEventListener('resize', function () { chartDirty = true; requestRender(); });
-  if (document.fonts && document.fonts.ready) document.fonts.ready.then(function () { colors = null; chartDirty = true; });
-
-  /* ───────────────────────── Uhren ───────────────────────── */
-  var clockFmt = {};
-  function updateClocks() {
-    var now = new Date();
-    document.querySelectorAll('.clock').forEach(function (c) {
-      var tz = c.getAttribute('data-tz');
-      var f = clockFmt[tz];
-      if (!f) {
-        try { f = clockFmt[tz] = new Intl.DateTimeFormat('de-DE', { timeZone: tz, hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }); }
-        catch (e) { f = clockFmt[tz] = new Intl.DateTimeFormat('de-DE', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }); }
-      }
-      setText(c.querySelector('.time'), f.format(now));
-    });
-    renderHeader();
-  }
-  setInterval(updateClocks, 1000);
-  updateClocks();
-
-  /* ───────────────────────── Laufband ───────────────────────── */
-  var TAPE = [
-    function () {
-      var s = snap(), tk = s.tick;
-      if (!tk || !isNum(tk.bid)) return [fmtSymbol(s.symbol), 'KEINE KURSE', ''];
-      var mid = isNum(tk.ask) ? (tk.bid + tk.ask) / 2 : tk.bid;
-      var pts = validPts(S.hist.prices), chg = pts.length ? mid - pts[0][1] : null;
-      return [fmtSymbol(s.symbol), fmt(tk.bid, digits()) + ' / ' + fmt(tk.ask, digits()) + (chg !== null ? '  ' + (chg >= 0 ? '▲ ' : '▼ ') + fmtSigned(chg, digits()) : ''), chg > 0 ? 'up' : chg < 0 ? 'down' : ''];
-    },
-    function () { var tk = snap().tick; return tk && isNum(tk.spread_pts) ? ['SPREAD', fmt(tk.spread_pts, 0) + ' PTS', ''] : null; },
-    function () { var a = snap().account; return a ? ['EQUITY', fmt(a.equity, 2) + curSfx(), ''] : null; },
-    function () { var t = toNum(obj(snap().stats).today); return t === null ? null : ['HEUTE', fmtSigned(t, 2) + curSfx(), t > 0 ? 'up' : t < 0 ? 'down' : '']; },
-    function () {
-      var st = obj(snap().stats);
-      if (!isNum(st.trades)) return null;
-      var wr = st.trades ? (toNum(st.wins) || 0) / st.trades * 100 : 0;
-      return ['TRADES', fmt(st.trades, 0) + '  WIN-RATE ' + fmt(wr, 0) + ' %', ''];
-    },
-    function () { var st = obj(snap().stats); return isNum(st.net) ? ['NETTO', fmtSigned(st.net, 2) + curSfx(), st.net > 0 ? 'up' : st.net < 0 ? 'down' : ''] : null; },
-    function () { var se = snap().session; return se && se.label ? ['SITZUNG', String(se.label).toUpperCase() + (se.trade === false ? ' (KEIN HANDEL)' : ''), ''] : null; },
-    function () { var m = snap().market; return m && m.regime ? ['REGIME', REGIMES[String(m.regime).toUpperCase()] || String(m.regime), ''] : null; },
-    function () { var m = snap().market; return m && isNum(m.atr) ? ['ATR', fmt(m.atr, 2), ''] : null; },
-    function () { var st = obj(snap().stats); return isNum(st.latency_avg_ms) && st.latency_avg_ms > 0 ? ['LATENZ Ø', fmt(st.latency_avg_ms, 1) + ' MS', ''] : null; },
-    function () {
-      var c = arr(snap().closed)[0];
-      if (!c) return null;
-      var pr = toNum(c.profit);
-      return ['LETZTER TRADE', String(c.side || '') + ' ' + (c.model || '') + ' ' + fmtSigned(pr, 2) + ' (' + (c.reason || '—') + ')', pr > 0 ? 'up' : pr < 0 ? 'down' : ''];
-    },
-    function () { var p = botPositions(); return p.length ? ['OFFEN', p.length + ' POS. · ' + fmtSigned(p.reduce(function (a, x) { return a + (toNum(x.profit) || 0); }, 0), 2) + curSfx(), ''] : null; },
-    function () {
-      var s = snap();
-      return ['STATUS', STATUS[s.status] ? STATUS[s.status][0] : (S.connected ? '—' : 'OFFLINE'), s.status === 'RUNNING' ? 'up' : s.status === 'ERROR' || s.status === 'HALTED' ? 'down' : ''];
-    }
-  ];
-  var tapeWin = $('tape-win'), tapeTrack = $('tape-track'), tapeIdx = 0, tapeOff = 0, tapeLast = 0, tapeHover = false;
-  function tapeHTML(v) {
-    return '<span class="k">' + esc(v[0]) + '</span><span class="v ' + (v[2] || '') + '">' + esc(v[1]) + '</span><span class="sep">◆</span>';
-  }
-  function tapeItem() {
-    for (var n = 0; n < TAPE.length; n++) {
-      var gi = tapeIdx++ % TAPE.length;
-      var v = null;
-      try { v = TAPE[gi](); } catch (e) { v = null; }
-      if (v) {
-        var html = tapeHTML(v);
-        var el = mk('span', 'tape-item', html);
-        el._gen = gi;
-        el._key = v[0];
-        el._html = html;
-        return el;
-      }
-    }
-    return mk('span', 'tape-item', '<span class="k">GOLD SCALPER</span><span class="sep">◆</span>');
-  }
-  /* Bereits laufende Einträge aktuell halten – sonst stünde z. B. noch „STATUS GESTOPPT“
-     oder „KEINE KURSE“ im Laufband, obwohl der Bot längst läuft. */
-  function tapeRefresh() {
-    var kids = tapeTrack.children;
-    for (var i = 0; i < kids.length; i++) {
-      var el = kids[i];
-      if (el._gen == null) continue;
-      var v = null;
-      try { v = TAPE[el._gen](); } catch (e) { v = null; }
-      if (!v) v = [el._key, '—', ''];
-      var html = tapeHTML(v);
-      if (el._html === html) continue;
-      var w0 = i === 0 ? el.offsetWidth : 0;
-      el.innerHTML = html;
-      el._html = html;
-      if (i === 0) tapeOff -= el.offsetWidth - w0;   /* linken Rand ruhig halten */
-    }
-  }
-  setInterval(tapeRefresh, 1000);
-  function tapeReset() {
-    tapeTrack.innerHTML = '';
-    tapeOff = tapeWin.clientWidth * 0.35;
-    tapeIdx = 0;
-  }
-  function tapeFill() {
-    var need = tapeWin.clientWidth + 300, guard = 0;
-    while (tapeTrack.scrollWidth + tapeOff < need && guard++ < 40) tapeTrack.appendChild(tapeItem());
-  }
-  function tapeFrame(ts) {
-    var dt = tapeLast ? Math.min(0.1, (ts - tapeLast) / 1000) : 0;
-    tapeLast = ts;
-    if (!tapeHover) tapeOff -= 62 * dt;
-    var first = tapeTrack.firstChild;
-    if (first) {
-      var fw = first.offsetWidth;
-      if (-tapeOff > fw) { tapeTrack.removeChild(first); tapeOff += fw; }
-    }
-    tapeFill();
-    tapeTrack.style.transform = 'translate3d(' + tapeOff.toFixed(1) + 'px,0,0)';
-    requestAnimationFrame(tapeFrame);
-  }
-  $('tape').addEventListener('mouseenter', function () { tapeHover = true; });
-  $('tape').addEventListener('mouseleave', function () { tapeHover = false; });
-  requestAnimationFrame(tapeFrame);
 
   /* ───────────────────────── Overlay (Verbindung / Beenden) ───────────────────────── */
-  var spinTimer = null, spinPos = 0, nextTry = 0, attempt = 0;
+  var nextTry = 0, attempt = 0, overlayMode = null, pageStart = Date.now();
   function showOverlay(mode) {
     var ov = $('overlay');
-    if (!mode) {
-      ov.hidden = true;
-      clearInterval(spinTimer);
-      spinTimer = null;
-      return;
-    }
+    overlayMode = mode || null;
+    if (!mode) { ov.hidden = true; return; }
     ov.hidden = false;
     ov.classList.toggle('quit', mode === 'quit');
     if (mode === 'quit') {
-      setText('ov-title', 'APP BEENDET');
+      setText('ov-title', 'Gold Scalper ist beendet');
       setText('ov-info', 'Der Bot ist gestoppt. Du kannst dieses Fenster jetzt schließen.');
-      $('ov-hint').innerHTML = 'Neu starten: „Gold Scalper“ auf dem Schreibtisch doppelklicken.<br>Offene Positionen bleiben durch Stop-Loss und Take-Profit beim Broker geschützt.';
-      setText('ov-spin', '[ ■ ■ ■  AUF WIEDERSEHEN  ■ ■ ■ ]');
-      clearInterval(spinTimer);
-      spinTimer = null;
+      setHTML('ov-hint', 'Neu starten: „Gold Scalper“ auf dem Schreibtisch doppelklicken.<br>Offene Positionen bleiben durch Stop-Loss und Take-Profit beim Broker geschützt.');
       return;
     }
-    setText('ov-title', S.everConnected ? 'VERBINDUNG ZUM BOT VERLOREN – VERBINDE NEU …' : 'VERBINDE MIT DEM BOT …');
-    if (!spinTimer) spinTimer = setInterval(spin, 120);
-    spin();
+    setText('ov-title', S.everConnected ? 'Verbindung zum Bot unterbrochen' : 'Verbinde mit dem Bot …');
+    overlayInfo();
   }
-  function spin() {
-    var W = 24, pos = spinPos++ % ((W - 4) * 2);
-    var p = pos < W - 4 ? pos : (W - 4) * 2 - pos;
-    var s = '';
-    for (var i = 0; i < W; i++) {
-      var dd = i - p;
-      s += dd === 0 || dd === 3 ? '▒' : dd === 1 || dd === 2 ? '█' : dd === -1 || dd === 4 ? '░' : ' ';
-    }
-    setText('ov-spin', '[' + s + ']');
+  function overlayInfo() {
+    if (overlayMode !== 'lost') return;
     var secs = Math.max(0, Math.ceil((nextTry - Date.now()) / 1000));
-    setText('ov-info', attempt ? 'VERSUCH ' + attempt + (secs ? ' · NÄCHSTER IN ' + secs + ' S' : ' · VERBINDE …') : 'VERBINDE …');
+    setText('ov-info', attempt ? 'Versuch ' + attempt + (secs ? ' · nächster in ' + secs + ' s' : ' · verbinde …') : 'Verbinde …');
   }
+
+  /* Sekundentakt: Countdowns (News, Pause) und „verzögert“-Anzeige aktuell halten, auch ohne neue Daten */
+  setInterval(function () {
+    overlayInfo();
+    if (document.hidden) return;
+    if (!S.connected || Date.now() - S.lastState > 1500) requestRender();
+  }, 1000);
 
   /* ───────────────────────── WebSocket ───────────────────────── */
   var ws = null, reconnectTimer = null, lastMsg = 0;
@@ -2297,7 +2627,10 @@
     var delay = Math.min(10000, 600 * Math.pow(2, Math.min(attempt - 1, 5))) * (0.85 + Math.random() * 0.3);
     if (attempt === 1) delay = 400;
     nextTry = Date.now() + delay;
-    if (!bootActive) showOverlay('lost');
+    /* Beim allerersten Laden nicht sofort ein Overlay aufblitzen lassen */
+    var grace = S.everConnected ? 0 : Math.max(0, 1500 - (Date.now() - pageStart));
+    if (!grace) showOverlay('lost');
+    else setTimeout(function () { if (!S.connected && !S.quitting) showOverlay('lost'); }, grace);
     reconnectTimer = setTimeout(function () {
       refreshToken().then(connect, connect);
     }, delay);
@@ -2308,46 +2641,49 @@
       try { ws.send('{"type":"ping"}'); } catch (e) { /* egal */ }
     }
   }, 10000);
-  setInterval(function () { if (S.connected) renderHeader(); }, 2000);
 
+  function markConnected() {
+    S.connected = true;
+    S.everConnected = true;
+    attempt = 0;
+    showOverlay(null);
+  }
   function handle(msg) {
     var type = msg && msg.type, data = msg ? msg.data : null;
     if (type === 'hello') {
       data = obj(data);
       var first = !S.everConnected;
-      S.connected = true;
-      S.everConnected = true;
-      attempt = 0;
+      markConnected();
       S.snap = data.snapshot && typeof data.snapshot === 'object' ? data.snapshot : null;
       S.lastState = Date.now();
-      var h = obj(data.history);
-      S.hist = { prices: arr(h.prices), equity: arr(h.equity), markers: arr(h.markers) };
+      setHistory(data.history);
       if (arr(data.schema).length) S.schema = data.schema;
+      if (arr(data.groups).length) S.groups = data.groups.map(String);
       if (data.settings) S.settings = normSettings(data.settings);
       addLogs(arr(data.logs), true);
       S.seenClosed = null;
-      tapeReset();
-      showOverlay(null);
-      bootConnected();
+      chartDirty = true;
       render();
-      if (!first) toast('VERBUNDEN', 'Verbindung zum Bot wiederhergestellt.', 'up', 3500);
+      if (!first) toast('Verbunden', 'Die Verbindung zum Bot ist wieder da.', 'up', 3500);
       return;
     }
-    if (!S.connected) { S.connected = true; S.everConnected = true; attempt = 0; showOverlay(null); bootConnected(); }
+    if (!S.connected) markConnected();
     if (type === 'state') {
       S.snap = data && typeof data === 'object' ? data : null;
       S.lastState = Date.now();
       requestRender();
     } else if (type === 'chart') {
-      var hh = obj(data);
-      S.hist = { prices: arr(hh.prices), equity: arr(hh.equity), markers: arr(hh.markers) };
-      chartDirty = true;
+      setHistory(data);
     } else if (type === 'log') {
       if (data) addLogs([data], false);
     } else if (type === 'event') {
       onEvent(obj(data));
     } else if (type === 'settings') {
-      if (data) { S.settings = normSettings(data.settings || data); if (data.schema) S.schema = data.schema; requestRender(); }
+      if (data) {
+        S.settings = normSettings(data.settings || data);
+        if (arr(data.schema).length) S.schema = data.schema;
+        requestRender();
+      }
     }
   }
 
@@ -2372,94 +2708,44 @@
     }
     switch (kind) {
       case 'open':
-        toast('POSITION ERÖFFNET', text || 'Neue Position.', '', 7000);
+        toast('Position eröffnet', text || 'Neue Position.', '', 7000);
         Sound.play('open');
-        flash();
         break;
       case 'close':
-        toast('POSITION GESCHLOSSEN', text || 'Position geschlossen.', pr > 0 ? 'up' : pr < 0 ? 'down' : '', 8000);
+        toast('Position geschlossen', text || 'Position geschlossen.', pr > 0 ? 'up' : pr < 0 ? 'down' : '', 8000);
         Sound.play(pr > 0 ? 'win' : pr < 0 ? 'loss' : 'info');
-        flash();
         break;
       case 'halt':
-        toast('HANDEL ANGEHALTEN', text, 'warn', 15000);
+        toast('Handel angehalten', text, 'warn', 15000);
         Sound.play('alarm');
         break;
       case 'error':
-        toast('FEHLER', text, 'down', 15000);
+        toast('Fehler', text, 'down', 15000);
         alarmLimited(text);
         break;
       case 'timestop':
-        toast('ZEIT-STOPP', text, '', 7000);
+        toast('Zeit-Stopp', text, '', 7000);
+        Sound.play('info');
+        break;
+      case 'news':
+        toast('News', text, /stopp/i.test(text) ? 'down' : 'warn', 9000);
+        Sound.play('info');
+        break;
+      case 'guard':
+        toast('Schutz', text, 'warn', 9000);
         Sound.play('info');
         break;
       case 'status':
-        /* Statuswechsel stehen bereits in Kopfzeile und Steuerpult – nur Fehler/Halt als Meldung
-           (dafür gibt es eigene 'error'/'halt'-Ereignisse), sonst würden bei jedem Start 3–4 Meldungen stapeln. */
+        /* Statuswechsel stehen bereits in Kopfzeile und Steuerung – nur Fehler/Halt als Meldung */
         break;
       default:
-        if (text) { toast('INFO', text, '', 6000); Sound.play('info'); }
+        if (text) { toast('Info', text, '', 6000); Sound.play('info'); }
     }
   }
-
-  /* ───────────────────────── Boot-Sequenz ───────────────────────── */
-  var bootActive = true, bootLinesDone = false, bootIsConnected = false, bootTimer = null;
-  function skipBoot() { finishBoot(); }
-  function finishBoot() {
-    if (!bootActive) return;
-    bootActive = false;
-    clearTimeout(bootTimer);
-    var b = $('boot');
-    b.classList.add('out');
-    setTimeout(function () { document.body.classList.remove('booting'); b.classList.remove('out'); }, 380);
-    try { sessionStorage.setItem('gs-booted', '1'); } catch (e) { /* egal */ }
-    if (!S.connected) showOverlay('lost');
-    requestRender();
-  }
-  function bootConnected() {
-    bootIsConnected = true;
-    if (bootActive && bootLinesDone) {
-      var pre = $('boot-text');
-      pre.innerHTML = pre.innerHTML.replace(/<span class="cur">█<\/span>$/, '<span class="ok">OK</span>');
-      Sound.play('boot');
-      bootTimer = setTimeout(finishBoot, 260);
-    }
-  }
-  (function boot() {
-    var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    var seen = false;
-    try { seen = sessionStorage.getItem('gs-booted') === '1'; } catch (e) { /* egal */ }
-    if (reduced || seen) { bootActive = false; document.body.classList.remove('booting'); return; }
-    var lines = [
-      'GOLD SCALPER TERMINAL  ·  BIOS V2.6',
-      '(C) 1987–2026  XAU/USD HOCHFREQUENZ-SYSTEME',
-      '',
-      'SPEICHERTEST ............ 640 KB  <span class="ok">OK</span>',
-      'PHOSPHOR-RÖHRE .......... WARM    <span class="ok">OK</span>',
-      'KURS-MODEM .............. 56K     <span class="ok">OK</span>',
-      'SICHERHEITS-TOKEN ....... ' + (TOKEN ? 'GELADEN <span class="ok">OK</span>' : '<span style="color:var(--down)">FEHLT</span>'),
-      '',
-      'VERBINDE MIT BOT-SERVER ' + esc(location.host || '127.0.0.1') + ' … '
-    ];
-    var pre = $('boot-text'), i = 0;
-    $('boot').addEventListener('click', skipBoot);
-    function next() {
-      if (!bootActive) return;
-      if (i < lines.length) {
-        pre.innerHTML = lines.slice(0, ++i).join('\n') + '<span class="cur">█</span>';
-        bootTimer = setTimeout(next, i === lines.length ? 120 : 85);
-        return;
-      }
-      bootLinesDone = true;
-      if (bootIsConnected) bootConnected();
-      else bootTimer = setTimeout(finishBoot, 2200);
-    }
-    next();
-  })();
 
   /* ───────────────────────── Nur EIN aktives Fenster ─────────────────────────
      Jeder Doppelklick auf die App öffnet ein neues Fenster. Das neue meldet sich hier; ältere
-     Fenster schließen sich (bzw. schalten ihre Töne stumm), damit Pieptöne nicht doppelt kommen. */
+     Fenster schließen sich (bzw. schalten ihre Töne stumm), damit Töne nicht doppelt kommen. */
   (function singleWindow() {
     if (typeof BroadcastChannel !== 'function') return;
     var me = Date.now().toString(36) + Math.random().toString(36).slice(2);
@@ -2478,12 +2764,12 @@
       if (m.type !== 'hello' || supersededBy) return;
       supersededBy = m.id;
       Sound.muted = true;
-      /* App-Fenster (--app) ohne Verlauf lassen sich schließen; offene Dialoge (z. B. SETUP) nie wegwerfen */
+      /* App-Fenster (--app) ohne Verlauf lassen sich schließen; offene Dialoge (z. B. Einstellungen) nie wegwerfen */
       if (!modals.length && history.length <= 1) {
         try { window.close(); } catch (e) { /* egal */ }
       }
       setTimeout(function () {
-        toast('NEUES FENSTER', 'Gold Scalper wurde in einem neuen Fenster geöffnet – hier sind die Töne aus. ' +
+        toast('Neues Fenster', 'Gold Scalper wurde in einem neuen Fenster geöffnet – hier sind die Töne aus. ' +
           'Dieses Fenster kannst du schließen.', 'warn', 15000);
       }, 300);
     };

@@ -24,6 +24,11 @@ Spread-Logik ("hohe Spreads in gewisser Art ignorieren"):
      groß ist, wird trotzdem gehandelt.
    * Spread-Spitzen gegenüber dem gleitenden Normal-Niveau (Z-Score) werden
      übersprungen, weil sie meist Sekunden später wieder verschwinden.
+
+Bestätigung (v2, guard.py): Ein Signal wird erst gehandelt, wenn es einige
+Sekunden "hält" (signal_holds): Ausbruch = Kurs bleibt außerhalb der alten
+Spanne und das Momentum zeigt weiter in die Richtung; Rückkehr = Kurs bleibt
+gedehnt, die Umkehr bleibt sichtbar und es geht nicht weiter gegen uns.
 """
 
 from __future__ import annotations
@@ -43,6 +48,16 @@ class Plan:
     tp_dist: float
     details: dict = field(default_factory=dict)
     blocked: str = ""
+
+    @property
+    def rr(self) -> float:
+        """Chance/Risiko-Verhältnis (TP-Abstand / SL-Abstand)."""
+        return self.tp_dist / self.sl_dist if self.sl_dist > 0 else 0.0
+
+    @property
+    def weighted(self) -> float:
+        """Gewichteter Score (Profil-Gewicht x Roh-Score) - Basis für den Mindest-Score."""
+        return float(self.details.get("weighted", self.score))
 
 
 @dataclass
@@ -143,4 +158,38 @@ class AdaptiveModel:
         return Plan(side, model, raw, sl, tp, {
             "weighted": weighted, "atr": atr, "er": f.er, "mom_z": f.mom_z, "imb": f.imb,
             "bb_z": f.bb_z, "cost": s.cost, "spread_z": f.spread_z,
+            # gebrochene Marke (Ausbruch) bzw. Referenzkurs - für die Bestätigung im TradeGovernor
+            "level": (f.hi if side == "BUY" else f.lo) if model == "Breakout" else None,
+            "ref": f.bid if side == "BUY" else f.ask,
         })
+
+    def min_score(self, prof: Profile) -> float:
+        """Mindest-Score ohne Vorsichts-Aufschlag (MIN_SIGNAL_SCORE oder Profilwert)."""
+        return self.cfg.min_signal_score if self.cfg.min_signal_score is not None else prof.min_score
+
+
+def signal_holds(f: Features, side: str, model: str, level: float | None, ref: float | None,
+                 sl_dist: float, spike_z: float = 3.0, mr_z: float = 2.0) -> bool:
+    """Ist ein Signal-Kandidat auf diesem Tick noch gültig (für die Bestätigungszeit)?
+
+    Breakout:  Kurs bleibt jenseits der gebrochenen Marke (BUY: Ask > altes Hoch,
+               SELL: Bid < altes Tief) und das Momentum zeigt weiter in die Richtung.
+    Reversion: Kurs bleibt gedehnt (|Bollinger-Z| >= 75 % der Einstiegsschwelle),
+               die kurzfristige Umkehr bleibt sichtbar und der Kurs ist seit dem
+               Signal nicht um mehr als einen halben Stop-Abstand weiter gegen uns gelaufen.
+    Immer: Indikatoren bereit, keine Spread-Spitze."""
+    if not f.data_ready or f.spread_z > spike_z:
+        return False
+    sgn = 1.0 if side == "BUY" else -1.0
+    if model == "Breakout":
+        if level is None:
+            return False
+        beyond = f.ask > level if side == "BUY" else f.bid < level
+        return beyond and sgn * f.mom_z > 0
+    if model == "Reversion":
+        stretched = -sgn * f.bb_z >= 0.75 * mr_z
+        turning = sgn * f.imb_fast > 0
+        price = f.bid if side == "BUY" else f.ask
+        not_worse = True if ref is None else sgn * (price - ref) > -0.5 * sl_dist
+        return stretched and turning and not_worse
+    return False

@@ -1,0 +1,1715 @@
+from __future__ import annotations
+
+# news.py - Nachrichten-Monitor für den Gold-Scalper (Demo-Bot).
+#
+# Drei inoffizielle, kostenlose Quellen werden im Hintergrund abgefragt:
+#
+# * Wirtschaftskalender (ForexFactory-Export, faireconomy.media) – alle 15 Min.
+#   Wichtige US-Termine (Impact "High") sperren neue Einstiege von
+#   NEWS_BLACKOUT_BEFORE_MIN vor bis NEWS_BLACKOUT_AFTER_MIN nach dem Termin,
+#   mittlere Termine ("Medium") bedeuten ±10 Min VORSICHT.
+# * FinancialJuice-Schlagzeilen (RSS) – jede Minute.
+# * Trump-Posts (trumpstruth.org, RSS-Spiegel von Truth Social) – alle 2 Min.
+#
+# Ergebnis ist eine NewsAssessment mit Ampel NORMAL / VORSICHT / STOPP, einem
+# deutschen Grund, einer Gold-Tendenz (bias -1..+1) und einem Risiko-Faktor.
+#
+# WICHTIG – ehrliche Einordnung: Die Einstufung der Schlagzeilen ist eine grobe
+# Stichwort-Heuristik (Wortlisten mit Wortgrenzen, Groß-/Kleinschreibung egal).
+# Sie versteht keine Sätze: Verneinungen ("no rate cut") werden NICHT erkannt
+# und wie die bejahte Aussage gewertet, Ironie/Zusammenhang ebenso wenig. Sie
+# soll den Bot nur VORSICHTIGER machen (lieber eine Pause zu viel), sie sagt
+# keine Kurse voraus. Die Quellen sind inoffiziell und können verzögert sein
+# oder ausfallen; Ausfälle legen den Bot nie lahm (letzte Daten bleiben im
+# Cache logs/news_cache.json erhalten).
+#
+# Zeit: Intern ist alles UTC (Unix-Sekunden). assess(now)/snapshot(now)
+# bekommen die Zeit als Parameter (Tests/Backtests), die Anzeige in lokaler
+# Zeit macht das Frontend.
+
+import asyncio
+import email.utils
+import hashlib
+import html
+import json
+import logging
+import math
+import os
+import re
+import ssl
+import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
+
+log = logging.getLogger("news")
+
+# =============================================================================
+#  Konstanten
+# =============================================================================
+USER_AGENT = "GoldScalper/2.0 (+demo bot)"
+
+DEFAULT_URLS: Dict[str, str] = {
+    "calendar": "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+    "calendar_next": "https://nfs.faireconomy.media/ff_calendar_nextweek.json",
+    "headlines": "https://www.financialjuice.com/feed.ashx?xy=rss",
+    "trump": "https://www.trumpstruth.org/feed",
+}
+
+SOURCES = ("calendar", "headlines", "trump")
+SOURCE_LABELS = {"calendar": "Wirtschaftskalender", "headlines": "FinancialJuice", "trump": "Trump"}
+
+POLL_INTERVAL_SEC = {"calendar": 900.0, "headlines": 60.0, "trump": 120.0}
+NEXTWEEK_INTERVAL_SEC = 6 * 3600.0     # Folgewoche (oft 404) nur selten probieren
+MIN_GAP_SEC = 60.0                      # nie öfter als 1x pro Minute je Quelle
+MAX_BACKOFF_SEC = 600.0                 # exponentielles Backoff bis 10 Min
+HTTP_TIMEOUT_SEC = 10.0
+MAX_BYTES = 3 * 1024 * 1024             # Schutz gegen riesige Antworten
+CACHE_NAME = "news_cache.json"
+CACHE_VERSION = 1
+
+LEVELS = ("NORMAL", "VORSICHT", "STOPP")
+LEVEL_RANK = {"NORMAL": 0, "VORSICHT": 1, "STOPP": 2}
+RISK_MULT = {"NORMAL": 1.0, "VORSICHT": 0.5, "STOPP": 0.0}
+
+# Regeln (Minuten bzw. Sekunden)
+MEDIUM_EVENT_WINDOW_MIN = 10.0          # mittlerer Termin: VORSICHT ±10 Min
+HEADLINE_CAUTION_MIN = 10.0             # wichtige Schlagzeile < 10 Min: VORSICHT
+HEADLINE_BURST_WINDOW_MIN = 5.0         # >= 2 wichtige Schlagzeilen < 5 Min ...
+HEADLINE_STOP_MIN = 15.0                # ... bzw. Eilmeldung/Krieg/Angriff: STOPP 15 Min
+CLOSE_BEFORE_SEC = 120.0                # Positionen ab 2 Min vor High-Termin schließen
+CALENDAR_STALE_SEC = 2 * 3600.0         # Kalender > 2 h nicht aktualisierbar ...
+CALENDAR_COVER_MARGIN_SEC = 86400.0     # ... und Cache deckt "jetzt" nicht ab -> VORSICHT
+BIAS_HALF_LIFE_MIN = 30.0
+BIAS_MAX_AGE_MIN = 240.0
+BIAS_STRONG = 0.5                       # |bias| >= 0.5 = deutliche Tendenz
+FUTURE_TOLERANCE_SEC = 120.0            # Zeitstempel leicht in der Zukunft (Uhrenabweichung)
+UPCOMING_MAX = 8
+UPCOMING_HORIZON_SEC = 36 * 3600.0
+HEADLINES_MAX = 40
+MAX_ITEMS = {"headlines": 300, "trump": 200}
+MAX_ITEM_AGE_SEC = 3 * 86400.0
+TITLE_MAX = 300
+TEXT_MAX = 2000
+
+IMPACT_WEIGHT = {"high": 1.0, "medium": 0.6, "low": 0.3}
+RELEVANT_COUNTRIES = ("USD", "ALL")
+
+
+# =============================================================================
+#  Ergebnis-Objekt
+# =============================================================================
+def bias_text(bias: float) -> str:
+    """Deutsche Beschreibung der Gold-Tendenz (z. B. "leicht positiv für Gold")."""
+    try:
+        b = float(bias)
+    except (TypeError, ValueError):
+        b = 0.0
+    if not math.isfinite(b) or abs(b) < 0.15:
+        return "neutral für Gold"
+    strength = "deutlich" if abs(b) >= BIAS_STRONG else "leicht"
+    return f"{strength} {'positiv' if b > 0 else 'negativ'} für Gold"
+
+
+def _side(side: Any) -> str:
+    s = str(side or "").strip().upper()
+    if s in ("BUY", "LONG", "KAUF", "KAUFEN", "1", "+1"):
+        return "BUY"
+    if s in ("SELL", "SHORT", "VERKAUF", "VERKAUFEN", "-1"):
+        return "SELL"
+    return ""
+
+
+@dataclass
+class NewsAssessment:
+    """Nachrichtenlage zu einem Zeitpunkt. Bitte als nur-lesend behandeln (wird gecacht)."""
+
+    level: str = "NORMAL"            # "NORMAL" | "VORSICHT" | "STOPP"
+    reason: str = ""                 # deutsch, z. B. "US-Verbraucherpreise (CPI) in 12 Min"
+    bias: float = 0.0                # -1..+1 (Gold), Halbwertszeit 30 Min
+    risk_mult: float = 1.0           # NORMAL 1.0, VORSICHT 0.5, STOPP 0.0
+    close_positions: bool = False    # True ab 2 Min vor High-Impact-Termin (NEWS_CLOSE_BEFORE_HIGH)
+    upcoming: list = field(default_factory=list)
+    headlines: list = field(default_factory=list)
+    sources: dict = field(default_factory=dict)
+    # --- Zusatzfelder ----------------------------------------------------------
+    reasons: list = field(default_factory=list)   # alle aktiven Gründe, wichtigster zuerst
+    until: Optional[float] = None    # Unix-Zeit, bis wann die aktuelle Stufe mindestens gilt
+    close_key: str = ""              # eindeutiger Schlüssel des Termins ("einmal pro Termin")
+    close_reason: str = ""           # z. B. "News: US-Verbraucherpreise (CPI)"
+    enabled: bool = True
+    computed_at: float = 0.0
+
+    @property
+    def bias_text(self) -> str:
+        return bias_text(self.bias)
+
+    @property
+    def blocks_entries(self) -> bool:
+        """STOPP = keine neuen Einstiege."""
+        return self.level == "STOPP"
+
+    def against_bias(self, side: Any) -> bool:
+        """VORSICHT und deutliche Gold-Tendenz (|bias| >= 0.5) gegen die Handelsrichtung."""
+        if self.level != "VORSICHT" or abs(self.bias) < BIAS_STRONG:
+            return False
+        s = _side(side)
+        return (s == "BUY" and self.bias < 0) or (s == "SELL" and self.bias > 0)
+
+    def entry_block_reason(self, side: Any = None) -> str:
+        """"" = Einstieg aus News-Sicht erlaubt, sonst deutscher Grund für die Ablehnung."""
+        if self.level == "STOPP":
+            return f"News-STOPP: {self.reason}" if self.reason else "News-STOPP"
+        if side is not None and self.against_bias(side):
+            what = "kein Kauf" if _side(side) == "BUY" else "kein Verkauf"
+            return f"News-VORSICHT: Nachrichtenlage {self.bias_text} – {what}"
+        return ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "level": self.level,
+            "reason": self.reason,
+            "reasons": list(self.reasons),
+            "bias": round(float(self.bias), 2),
+            "bias_text": self.bias_text,
+            "risk_mult": self.risk_mult,
+            "close_positions": self.close_positions,
+            "until": _iso(self.until),
+            "sources": self.sources,
+            "upcoming": self.upcoming,
+            "headlines": self.headlines,
+        }
+
+
+# =============================================================================
+#  Zeit- und Text-Helfer
+# =============================================================================
+def _iso(ts: Optional[float]) -> Optional[str]:
+    if ts is None:
+        return None
+    try:
+        return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError, TypeError):
+        return None
+
+
+def _fmt_dur(sec: float, round_up: bool = True) -> str:
+    """Dauer als "12 Min" / "1 Std 5 Min" (Countdown aufgerundet, vergangene Zeit abgerundet)."""
+    minutes = sec / 60.0
+    m = int(math.ceil(minutes - 1e-9)) if round_up else int(math.floor(minutes + 1e-9))
+    m = max(0, m)
+    if m < 60:
+        return f"{m} Min"
+    h, r = divmod(m, 60)
+    return f"{h} Std {r} Min" if r else f"{h} Std"
+
+
+def _ago(sec: float) -> str:
+    if sec < 60.0:
+        return "gerade eben"
+    return f"vor {_fmt_dur(sec, round_up=False)}"
+
+
+def parse_iso_utc(value: Any) -> Optional[float]:
+    """ISO-Zeit mit Offset ("2026-10-09T08:30:00-04:00", "…Z") -> Unix-Sekunden (UTC).
+    Ohne Offset wird UTC angenommen."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    s = value.strip()
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    # "+0000" -> "+00:00" (fromisoformat in 3.9 kennt nur die Doppelpunkt-Form)
+    m = re.match(r"^(.*[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)([+-])(\d{2})(\d{2})$", s)
+    if m:
+        s = f"{m.group(1)}{m.group(2)}{m.group(3)}:{m.group(4)}"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        return dt.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def parse_rfc822_utc(value: Any) -> Optional[float]:
+    """RFC-822-Datum ("Fri, 09 Oct 2026 18:10:19 GMT") -> Unix-Sekunden (UTC)."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = email.utils.parsedate_to_datetime(value.strip())
+    except (TypeError, ValueError, IndexError):
+        dt = None
+    if dt is None:
+        # Manche Feeds liefern ISO statt RFC 822
+        return parse_iso_utc(value)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        return dt.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+_CTRL_RX = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_WS_RX = re.compile(r"\s+")
+_URL_RX = re.compile(r"\bhttps?://\S+|\bwww\.\S+", re.I)
+_DOMAIN_PATH_RX = re.compile(r"^[\w.-]+\.[a-z]{2,}(?:/|$)", re.I)
+
+
+def _clean(text: Any, limit: int = TITLE_MAX) -> str:
+    s = "" if text is None else str(text)
+    s = _CTRL_RX.sub(" ", s)
+    s = _WS_RX.sub(" ", s).strip()
+    if len(s) > limit:
+        s = s[: limit - 1].rstrip() + "…"
+    return s
+
+
+def _strip_tags(s: str) -> str:
+    return re.sub(r"<[^>]*>", "", s)
+
+
+def html_to_text(fragment: Any) -> str:
+    """HTML-Beschreibung (z. B. Trump-Post) -> reiner Text ohne Tags/Links."""
+    if not fragment:
+        return ""
+    s = str(fragment)
+    s = re.sub(r"(?is)<(script|style)\b.*?</\1\s*>", " ", s)
+
+    def _anchor(m: "re.Match[str]") -> str:
+        inner = html.unescape(_strip_tags(m.group(1))).strip()
+        if inner.lower().startswith(("http://", "https://", "www.")) or _DOMAIN_PATH_RX.match(inner):
+            return " "                       # sichtbarer Link-Text = URL -> weg
+        return f" {inner} "                  # z. B. "@Benutzer"
+
+    s = re.sub(r"(?is)<a\b[^>]*>(.*?)</a\s*>", _anchor, s)
+    s = re.sub(r"(?i)<br\s*/?>|</?(?:p|div|li|ul|ol|blockquote|h[1-6]|tr|td)\b[^>]*>", " ", s)
+    s = _strip_tags(s)
+    s = html.unescape(s)
+    s = _URL_RX.sub(" ", s)
+    return _clean(s, TEXT_MAX)
+
+
+def _safe_link(url: Any) -> str:
+    """Nur http(s)-Links durchreichen (das Frontend öffnet sie extern)."""
+    s = _clean(url, 1000)
+    if s.lower().startswith(("http://", "https://")) and not any(c in s for c in ' "<>\\'):
+        return s
+    return ""
+
+
+def _norm_text(text: str) -> str:
+    return _WS_RX.sub(" ", text.replace("’", "'").replace("‘", "'").replace("`", "'")).strip()
+
+
+# =============================================================================
+#  Klassifikation (grobe Stichwort-Heuristik!)
+# =============================================================================
+def _rx(pattern: str) -> "re.Pattern[str]":
+    return re.compile(pattern, re.I)
+
+
+# "Fed" absichtlich mit Groß-/Kleinschreibung ("fed up" ist kein Notenbank-Thema).
+_FED = r"(?-i:\bFed\b|\bFED\b)|\bfomc\b|\bpowell\b|\bfederal reserve\b"
+_WAR = (r"(?<!trade )(?<!price )(?<!currency )(?<!culture )(?<!tariff )(?<!chip )"
+        r"\bwars?\b|\bwartime\b|\binvasion\b|\binvad(?:e|es|ed|ing)\b")
+_ATTACK = (r"\battack(?:s|ed|ing)?\b|\bmissiles?\b|\b(?:air\s?)?strikes?\b(?!\s+prices?)|\bstruck\b"
+           r"|\bbomb(?:s|ed|ing|ings)?\b")
+_TARIFF = r"\btariffs?\b|\btrade wars?\b"
+_SANCTION = r"\bsanction(?:s|ed|ing)?\b"
+_GOLD = r"\bgold\b(?!\s+cards?)|\bbullion\b|\bxau(?:usd)?\b"
+_CHINA = r"\bchina\b|\bchinese\b|\bbeijing\b|\bxi jinping\b"
+_IRAN = r"\biran(?:ian|ians|'s)?\b|\birgc\b|\btehran\b|\bhormuz\b"
+_RUSSIA = r"\brussia(?:n|ns|'s)?\b|\bkremlin\b|\bputin\b"
+_DOLLAR = (r"(?<!billion )(?<!million )(?<!trillion )(?<!thousand )(?<!\d )"
+           r"\bdollars?\b|\bdxy\b|\bgreenback\b")
+_OIL = r"(?<!olive )\boil\b|\bcrude\b|\bbrent\b|\bwti\b"
+_RATES = (r"\binterest[- ]rates?\b|\brates?\s+(?:cuts?|hikes?|decisions?)\b"
+          r"|\b(?:cut|cuts|cutting|lower|lowering|raise|raises|raising|hike|hikes|hiking)\s+"
+          r"(?:the\s+)?(?:interest\s+)?rates?\b")
+
+# Wichtig (impact "high")
+_HIGH_TERMS: List[Tuple[str, "re.Pattern[str]"]] = [
+    ("Eilmeldung", _rx(r"\bbreaking\b")),
+    ("Fed", _rx(_FED)),
+    ("Zinsen", _rx(r"\b(?:interest[- ])?rate decisions?\b|\brate (?:cut|hike)s?\b"
+                   r"|\b(?:cut|cuts|cutting|hike|hikes|hiking|raise|raises|raising)\s+(?:interest\s+)?rates\b")),
+    ("Inflation", _rx(r"\b(?:core\s+)?(?:cpi|pce)\b")),
+    ("Arbeitsmarkt", _rx(r"\bnfp\b|\bnon-?\s?farm\b|\bpayrolls?\b|\bjobs report\b")),
+    ("BIP", _rx(r"\bgdp\b")),
+    ("Zölle", _rx(_TARIFF)),
+    ("Sanktionen", _rx(_SANCTION)),
+    ("Krieg", _rx(_WAR)),
+    ("Angriff", _rx(_ATTACK)),
+    ("Atom", _rx(r"\bnuclear\b")),
+    ("Notlage", _rx(r"\bemergency\b")),
+    ("Zahlungsausfall", _rx(r"(?<!by )\bdefault(?:s|ed)?\b")),
+    ("Gold", _rx(_GOLD)),
+]
+# Mittel (impact "medium")
+_MEDIUM_TERMS: List[Tuple[str, "re.Pattern[str]"]] = [
+    ("Trump", _rx(r"\btrump(?:'s)?\b")),
+    ("China", _rx(_CHINA)),
+    ("Iran", _rx(_IRAN)),
+    ("Israel", _rx(r"\bisrael(?:i|is|'s)?\b")),
+    ("Russland", _rx(_RUSSIA)),
+    ("Ukraine", _rx(r"\bukrain(?:e|ian|ians|e's)\b|\bkyiv\b|\bzelensk\w*")),
+    ("Anleihen", _rx(r"\byields?\b|\btreasury\b|\btreasuries\b")),
+    ("Dollar", _rx(_DOLLAR)),
+    ("EZB", _rx(r"\becb\b|\blagarde\b")),
+    ("BoJ", _rx(r"\bboj\b|\bbank of japan\b")),
+    ("Öl", _rx(_OIL)),
+    ("OPEC", _rx(r"\bopec\b")),
+    ("Konjunktur", _rx(r"\bism\b|\bpmi\b")),
+    ("Arbeitsmarkt", _rx(r"\b(?:jobless|unemployment|initial) claims\b|\bunemployment\b")),
+    ("Einzelhandel", _rx(r"\bretail sales\b")),
+    ("Inflation", _rx(r"\binflation\b|\bppi\b")),
+]
+# Trump + eines dieser Themen = Markt-Stichwort (Trump-Post -> STOPP, Schlagzeile -> high)
+_TRUMP_MARKET_TERMS: List[Tuple[str, "re.Pattern[str]"]] = [
+    ("Zölle", _rx(_TARIFF)),
+    ("Fed", _rx(_FED)),
+    ("Zinsen", _rx(_RATES)),
+    ("China", _rx(_CHINA)),
+    ("Gold", _rx(_GOLD)),
+    ("Dollar", _rx(_DOLLAR)),
+    ("Krieg", _rx(_WAR)),
+    ("Iran", _rx(_IRAN)),
+    ("Russland", _rx(_RUSSIA)),
+    ("Öl", _rx(_OIL)),
+    ("Sanktionen", _rx(_SANCTION)),
+]
+# Laut Spezifikation machen Öl/Sanktionen eine Trump-SCHLAGZEILE nicht automatisch "high"
+_TRUMP_HIGH_TAGS = frozenset(("Zölle", "Fed", "Zinsen", "China", "Gold", "Dollar", "Krieg", "Iran", "Russland"))
+_SEVERE_TAGS = frozenset(("Eilmeldung", "Krieg", "Angriff"))
+_TRUTH_SOCIAL_RX = _rx(r"\btruth\s*social\b")
+
+_UP = (r"(?:rise|rises|rose|rising|surge|surges|surged|surging|jump|jumps|jumped|climb|climbs|climbed"
+       r"|soar|soars|soared|spike|spikes|spiked|gain|gains|gained|rall(?:y|ies|ied))")
+_DOWN = (r"(?:fall|falls|fell|falling|drop|drops|dropped|slide|slides|slid|sink|sinks|sank|tumble|tumbles"
+         r"|tumbled|plunge|plunges|plunged|slump|slumps|slumped|decline|declines|declined|weaken|weakens|weakened)")
+_LABOR = r"(?:payrolls?|nfp|jobs|employment|hiring|labou?r market)"
+
+# Gold-Richtung: (Gewicht, Muster). + = gut für Gold (bullish), - = schlecht (bearish).
+# Entspannungs-Wörter wiegen doppelt, damit "Ceasefire in Ukraine war" negativ bleibt.
+_BIAS_TERMS: List[Tuple[int, "re.Pattern[str]"]] = [
+    # bullish
+    (1, _rx(r"\brate cuts?\b|\b(?:cut|cuts|cutting|lower|lowering)\s+(?:the\s+)?(?:interest\s+)?rates?\b")),
+    (1, _rx(r"\bdovish\b|\b(?:monetary|policy|quantitative) easing\b")),
+    (1, _rx(r"(?<!de-)(?<!de)\bescalat\w*")),
+    (1, _rx(_ATTACK)),
+    (1, _rx(r"(?<!trade )(?<!price )(?<!currency )\bwars?\b|\binvasion\b|\binvad(?:e|es|ed|ing)\b")),
+    (1, _rx(r"\bsafe[- ]havens?\b|\brisk[- ]off\b|\bgeopolitical (?:tensions?|risks?)\b")),
+    (1, _rx(r"\btariffs?\b|\btrade wars?\b")),
+    (1, _rx(_SANCTION)),
+    (1, _rx(r"\bweak(?:er|ening)?\s+(?:us\s+|u\.s\.\s+)?dollar\b|\bdollar\s+" + _DOWN + r"\b")),
+    (1, _rx(r"\bcentral banks?\b.{0,40}\b(?:buy|buys|buying|bought|add|adds|added|purchas\w*)\b.{0,30}\bgold\b")),
+    (1, _rx(r"\brecession\b")),
+    (1, _rx(r"\b(?:cool|cooler|cooling|soft|softer|softening|slower)\s+(?:than[- ]expected\s+)?(?:inflation|cpi|pce)\b"
+            r"|\b(?:cooler|softer|weaker)[- ]than[- ](?:expected|forecast)\b"
+            r"|\b(?:inflation|cpi|pce)\s+(?:cools|cooled|eases|eased|slows|slowed)\b")),
+    (1, _rx(r"\b" + _LABOR + r"\b.{0,40}\bmiss(?:es|ed)?\b|\bmiss(?:es|ed)?\b.{0,40}\b" + _LABOR + r"\b"
+            r"|\bweak(?:er)?\s+(?:than[- ]expected\s+)?" + _LABOR + r"\b")),
+    (1, _rx(r"\b(?:jobless|unemployment|initial) claims\s+" + _UP + r"\b|\bunemployment(?: rate)?\s+" + _UP + r"\b")),
+    (1, _rx(r"\byields?\s+" + _DOWN + r"\b|\blower\s+(?:treasury\s+)?yields\b")),
+    (1, _rx(r"\bgold\s+" + _UP + r"\b|\bgold\b.{0,30}\b(?:record high|all[- ]time high|new record|fresh record)\b")),
+    # bearish
+    (-1, _rx(r"\brate hikes?\b|\b(?:hike|hikes|hiking|raise|raises|raising)\s+(?:the\s+)?(?:interest\s+)?rates?\b"
+             r"|\bhigher for longer\b")),
+    (-1, _rx(r"\bhawkish\b")),
+    (-2, _rx(r"\bcease[- ]?fires?\b|\btruce\b|\barmistice\b|\bde-?escalat\w*")),
+    (-2, _rx(r"\bpeace (?:deal|agreement|accord|plan)s?\b")),
+    (-1, _rx(r"\bpeace talks?\b")),
+    (-1, _rx(r"\bstrong(?:er|ing)?\s+(?:us\s+|u\.s\.\s+)?dollar\b|\bdollar\s+" + _UP + r"\b")),
+    (-1, _rx(r"\byields?\s+" + _UP + r"\b|\bhigher\s+(?:treasury\s+)?yields\b")),
+    (-1, _rx(r"\bhot(?:ter)?\s+(?:than[- ]expected\s+)?(?:inflation|cpi|pce)\b"
+             r"|\bhotter[- ]than[- ](?:expected|forecast)\b|\bstick(?:y|ier)\s+inflation\b"
+             r"|\b(?:inflation|cpi|pce)\s+(?:accelerates|accelerated|heats up|re-?accelerat\w*)\b")),
+    (-1, _rx(r"\b" + _LABOR + r"\b.{0,40}\bbeats?\b|\bbeats?\b.{0,40}\b" + _LABOR + r"\b"
+             r"|\bstrong(?:er)?\s+(?:than[- ]expected\s+)?" + _LABOR + r"\b"
+             r"|\bstronger[- ]than[- ](?:expected|forecast)\b")),
+    (-1, _rx(r"\b(?:jobless|unemployment|initial) claims\s+" + _DOWN + r"\b")),
+    (-1, _rx(r"\brisk[- ]on\b|\btrade (?:deal|agreement|truce)s?\b")),
+    (-2, _rx(r"\btariffs?\b.{0,25}\b(?:cut|cuts|removed|lifted|paused|suspended|eased|reduced|dropped|scrapped)\b"
+             r"|\b(?:lower|lowering|cut|cuts|remove|removes|lift|lifts|pause|pauses|suspend|suspends)"
+             r"\s+(?:the\s+)?tariffs?\b")),
+    (-1, _rx(r"\bgold\s+" + _DOWN + r"\b")),
+]
+
+# Datenveröffentlichungen ("US CPI MoM Actual 0.4% (Forecast 0.3%, Previous 0.2%)"):
+# Ist > Prognose ergibt je nach Kennzahl eine Richtung (nur US-Daten).
+_RELEASE_RX = re.compile(
+    r"^(?P<name>.+?)\s+Actual\s+(?P<a>[-+]?\d[\d,]*(?:\.\d+)?)\s*(?P<ua>%|[KMBT]\b)?\s*"
+    r"\(\s*Forecast\s+(?P<f>[-+]?\d[\d,]*(?:\.\d+)?)\s*(?P<uf>%|[KMBT]\b)?", re.I)
+_US_RELEASE_RX = _rx(r"^(?:US|U\.S\.)\s|michigan|^(?:ism|adp|jolts|nonfarm|non-farm|non farm|initial jobless|"
+                     r"continuing jobless|jobless|core pce|pce|philly fed|philadelphia fed|empire state|chicago pmi)\b")
+# (Muster, Richtung wenn Ist > Prognose) – erste passende Familie gilt
+_RELEASE_FAMILIES: List[Tuple["re.Pattern[str]", int]] = [
+    (_rx(r"\bcpi\b|\bpce\b|\bppi\b|inflation|price index|\bprices\b|hourly earnings"), -1),
+    (_rx(r"claims"), +1),
+    (_rx(r"unemployment rate"), +1),
+    (_rx(r"payrolls|non-?\s?farm|employment change|\badp\b|jolts|job openings"), -1),
+    (_rx(r"\bgdp\b|retail sales|\bism\b|\bpmi\b|durable goods|industrial production"), -1),
+]
+
+
+def _release_bias(title: str) -> Optional[int]:
+    m = _RELEASE_RX.search(title)
+    if not m:
+        return None
+    name = m.group("name").strip()
+    if not _US_RELEASE_RX.search(name):
+        return None
+    if (m.group("ua") or "").upper() != (m.group("uf") or "").upper():
+        return None
+    try:
+        actual = float(m.group("a").replace(",", ""))
+        forecast = float(m.group("f").replace(",", ""))
+    except ValueError:
+        return None
+    for rx, direction in _RELEASE_FAMILIES:
+        if rx.search(name):
+            if math.isclose(actual, forecast, abs_tol=1e-9):
+                return 0
+            return direction if actual > forecast else -direction
+    return None
+
+
+@dataclass
+class Classification:
+    impact: str = "low"                 # "high" | "medium" | "low"
+    bias: int = 0                       # +1 gut für Gold, -1 schlecht, 0 unklar
+    tags: List[str] = field(default_factory=list)
+    severe: bool = False                # Eilmeldung / Krieg / Angriff (Schlagzeilen)
+    market_tags: List[str] = field(default_factory=list)   # Trump-Markt-Stichwörter
+    trump: bool = False                 # erwähnt Trump bzw. ist ein Trump-Post
+    trump_post: bool = False            # zählt für die Trump-Post-Regel
+
+
+def classify(text: str, source: str = "headlines", title: Optional[str] = None) -> Classification:
+    """Grobe Stichwort-Einstufung einer Schlagzeile / eines Posts.
+
+    source: "headlines" (FinancialJuice) oder "trump". Wörter werden mit Wortgrenzen und
+    ohne Beachtung der Groß-/Kleinschreibung gesucht (Ausnahme: "Fed"). Verneinungen werden
+    bewusst ignoriert (heuristisch!)."""
+    src = "trump" if source == "trump" else "headlines"
+    s = _norm_text(text or "")
+    head = _norm_text(title) if title else s
+    tags: List[str] = []
+
+    def _add(tag: str) -> None:
+        if tag not in tags:
+            tags.append(tag)
+
+    high = False
+    for tag, rx in _HIGH_TERMS:
+        if rx.search(s):
+            high = True
+            _add(tag)
+    medium = False
+    for tag, rx in _MEDIUM_TERMS:
+        if rx.search(s):
+            medium = True
+            _add(tag)
+    trump = src == "trump" or "Trump" in tags
+    market = [tag for tag, rx in _TRUMP_MARKET_TERMS if rx.search(s)] if trump else []
+
+    if src == "trump":
+        impact = "high" if market else "medium"
+        tags = [t for t in tags if t not in ("Trump", "Eilmeldung")]
+        for t in reversed(market):            # Markt-Stichwörter zuerst
+            if t in tags:
+                tags.remove(t)
+            tags.insert(0, t)
+    else:
+        if trump and any(t in _TRUMP_HIGH_TAGS for t in market):
+            high = True
+        impact = "high" if high else ("medium" if medium else "low")
+
+    bias: Optional[int] = _release_bias(head) if src == "headlines" else None
+    if bias is None:
+        score = 0
+        for weight, rx in _BIAS_TERMS:
+            if rx.search(s):
+                score += weight
+        bias = (score > 0) - (score < 0)
+    if bias != 0 and impact == "low":
+        impact = "medium"                     # richtungsrelevante Meldungen sind nie ganz unwichtig
+
+    severe = src == "headlines" and impact == "high" and any(t in _SEVERE_TAGS for t in tags)
+    trump_post = src == "trump" or (trump and bool(_TRUTH_SOCIAL_RX.search(s)))
+    return Classification(impact=impact, bias=int(bias), tags=tags[:4], severe=severe,
+                          market_tags=market, trump=trump, trump_post=trump_post)
+
+
+# =============================================================================
+#  Kalender: Parser und deutsche Terminnamen
+# =============================================================================
+_EVENT_NAMES_DE: List[Tuple["re.Pattern[str]", str]] = [
+    (_rx(r"^core cpi"), "US-Kerninflation (Core CPI)"),
+    (_rx(r"\bcpi\b"), "US-Verbraucherpreise (CPI)"),
+    (_rx(r"^core pce"), "US-PCE-Kerninflation"),
+    (_rx(r"\bpce\b"), "US-PCE-Inflation"),
+    (_rx(r"\bppi\b"), "US-Erzeugerpreise (PPI)"),
+    (_rx(r"^adp\b"), "ADP-Arbeitsmarktbericht"),
+    (_rx(r"non-?farm employment change|non-?farm payrolls"), "US-Arbeitsmarktbericht (NFP)"),
+    (_rx(r"unemployment rate"), "US-Arbeitslosenquote"),
+    (_rx(r"unemployment claims|jobless claims"), "US-Erstanträge auf Arbeitslosenhilfe"),
+    (_rx(r"average hourly earnings"), "US-Stundenlöhne"),
+    (_rx(r"jolts"), "US-Stellenangebote (JOLTS)"),
+    (_rx(r"federal funds rate"), "Fed-Zinsentscheid"),
+    (_rx(r"fomc statement"), "Fed-Zinsentscheid (Statement)"),
+    (_rx(r"fomc press conference"), "Fed-Pressekonferenz"),
+    (_rx(r"fomc (?:meeting )?minutes"), "Fed-Sitzungsprotokoll"),
+    (_rx(r"fomc economic projections"), "Fed-Projektionen"),
+    (_rx(r"\bgdp\b"), "US-Wirtschaftswachstum (BIP)"),
+    (_rx(r"retail sales"), "US-Einzelhandelsumsätze"),
+    (_rx(r"ism manufacturing"), "ISM-Index Industrie"),
+    (_rx(r"ism services|ism non-manufacturing"), "ISM-Index Dienstleistungen"),
+    (_rx(r"uom inflation expectations"), "US-Inflationserwartung (Uni Michigan)"),
+    (_rx(r"uom consumer sentiment"), "US-Verbraucherstimmung (Uni Michigan)"),
+    (_rx(r"cb consumer confidence"), "US-Verbrauchervertrauen (Conference Board)"),
+    (_rx(r"durable goods"), "US-Auftragseingänge langlebiger Güter"),
+    (_rx(r"empire state"), "Empire-State-Index"),
+    (_rx(r"philly fed"), "Philly-Fed-Index"),
+    (_rx(r"crude oil inventories"), "US-Rohöllagerbestände"),
+    (_rx(r"bond auction"), "US-Anleihenauktion"),
+    (_rx(r"president trump speaks"), "Rede von Präsident Trump"),
+    (_rx(r"opec"), "OPEC-Treffen"),
+]
+
+
+def event_title_de(title: str, country: str = "USD") -> str:
+    """Deutscher Kurzname eines Kalendertermins (Fallback: Originaltitel)."""
+    t = _clean(title, 120)
+    m = re.match(r"(?i)^fed chair (\w+) speaks", t)
+    if m:
+        return f"Rede von Fed-Chef {m.group(1)}"
+    m = re.match(r"(?i)^fomc member (\w+) speaks", t)
+    if m:
+        return f"Rede von Fed-Mitglied {m.group(1)}"
+    for rx, name in _EVENT_NAMES_DE:
+        if rx.search(t):
+            return name
+    if str(country).upper() == "USD":
+        return f"US-Termin: {t}"
+    return t
+
+
+def parse_calendar(data: Any) -> List[Dict[str, Any]]:
+    """ForexFactory-JSON (Liste oder Text) -> [{"t","title","country","impact","forecast","previous"}].
+    Wirft ValueError bei ungültigem Format."""
+    if isinstance(data, (bytes, bytearray)):
+        data = bytes(data).decode("utf-8", errors="replace")
+    if isinstance(data, str):
+        data = json.loads(data.lstrip("\ufeff"))
+    if isinstance(data, dict):
+        for key in ("events", "data", "items"):
+            if isinstance(data.get(key), list):
+                data = data[key]
+                break
+    if not isinstance(data, list):
+        raise ValueError("Kalender: Liste erwartet")
+    events: List[Dict[str, Any]] = []
+    for raw in data:
+        if not isinstance(raw, dict):
+            continue
+        t = parse_iso_utc(raw.get("date"))
+        title = _clean(raw.get("title"), 160)
+        if t is None or not title:
+            continue
+        impact = _clean(raw.get("impact"), 20).capitalize()
+        events.append({
+            "t": t,
+            "title": title,
+            "country": _clean(raw.get("country"), 10),
+            "impact": impact,
+            "forecast": _clean(raw.get("forecast"), 30),
+            "previous": _clean(raw.get("previous"), 30),
+        })
+    events.sort(key=lambda e: e["t"])
+    return events
+
+
+# =============================================================================
+#  RSS-Parser
+# =============================================================================
+class _FeedError(Exception):
+    def __init__(self, message: str, status: int = 0, retry_after: Optional[float] = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+
+
+def _local(tag: Any) -> str:
+    return str(tag).rsplit("}", 1)[-1].lower() if isinstance(tag, str) else ""
+
+
+_CDATA_RX = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.S)
+
+
+def _regex_items(text: str) -> List[Dict[str, str]]:
+    """Notfall-Parser für kaputtes XML (z. B. unescapte Zeichen)."""
+    items: List[Dict[str, str]] = []
+    for block in re.findall(r"(?is)<item\b[^>]*>(.*?)</item\s*>", text):
+        fields: Dict[str, str] = {}
+        for m in re.finditer(r"(?is)<([\w:.-]+)\b[^>]*>(.*?)</\1\s*>", block):
+            name = m.group(1).rsplit(":", 1)[-1].lower()
+            raw = m.group(2)
+            if "<![CDATA[" in raw:
+                value = "".join(_CDATA_RX.findall(raw))
+            else:
+                value = html.unescape(raw)
+            fields.setdefault(name, value)
+        items.append(fields)
+    return items
+
+
+def _raw_rss_items(data: Any) -> List[Dict[str, str]]:
+    if isinstance(data, str):
+        raw = data.encode("utf-8", errors="replace")
+    elif isinstance(data, (bytes, bytearray)):
+        raw = bytes(data)
+    else:
+        raise ValueError("RSS: Text erwartet")
+    if len(raw) > MAX_BYTES:
+        raise ValueError("RSS: zu groß")
+    # Keine DTDs/Entities (Schutz vor "Billion Laughs"); RSS braucht sie nicht.
+    if re.search(rb"<!ENTITY", raw, re.I):
+        raise ValueError("RSS: DTD/ENTITY nicht erlaubt")
+    raw = re.sub(rb"(?is)<!DOCTYPE[^>\[]*>", b"", raw)
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        text = raw.decode("utf-8", errors="replace")
+        items = _regex_items(text)
+        if not items and "<rss" not in text[:2000].lower() and "<feed" not in text[:2000].lower():
+            raise ValueError("RSS: kein gültiger Feed")
+        return items
+    if _local(root.tag) not in ("rss", "rdf", "feed", "channel"):
+        raise ValueError("RSS: kein gültiger Feed")
+    items = []
+    for el in root.iter():
+        if _local(el.tag) not in ("item", "entry"):
+            continue
+        fields: Dict[str, str] = {}
+        for child in list(el):
+            name = _local(child.tag)
+            if name == "link" and not (child.text or "").strip() and child.get("href"):
+                value = child.get("href") or ""        # Atom
+            else:
+                value = "".join(child.itertext())
+            fields.setdefault(name, value)
+        items.append(fields)
+    return items
+
+
+_FJ_PREFIX_RX = re.compile(r"^\s*financial\s*juice\s*:\s*", re.I)
+_NO_TITLE_RX = re.compile(r"^\s*(?:\[no title\].*|rt:?)\s*$", re.I)
+
+
+def parse_rss(data: Any, source: str, fetched_at: Optional[float] = None) -> List[Dict[str, Any]]:
+    """RSS 2.0 -> [{"id","t","title","link","text"}] (neueste zuerst). Wirft ValueError."""
+    src = _norm_source(source)
+    if src not in ("headlines", "trump"):
+        raise ValueError(f"Unbekannte Quelle: {source!r}")
+    fallback_t = float(fetched_at) if fetched_at is not None else time.time()
+    out: List[Dict[str, Any]] = []
+    for f in _raw_rss_items(data):
+        title_raw = html.unescape(f.get("title") or "")
+        link = _safe_link(f.get("link") or f.get("guid") or "")
+        guid = _clean(f.get("guid") or "", 300)
+        t = parse_rfc822_utc(f.get("pubdate") or f.get("date") or f.get("published") or f.get("updated") or "")
+        if t is None:
+            t = fallback_t
+        if src == "headlines":
+            title = _clean(_FJ_PREFIX_RX.sub("", title_raw))
+            text = title
+        else:
+            desc = html_to_text(f.get("description") or f.get("encoded") or f.get("content") or "")
+            title = _clean(title_raw)
+            if not title or _NO_TITLE_RX.match(title):
+                repost = title.upper().startswith("RT") or desc.upper().startswith("RT")
+                if desc and not _NO_TITLE_RX.match(desc):
+                    title = _clean(desc)
+                else:
+                    title = "(Repost ohne Text)" if repost else "(Bild/Video ohne Text)"
+            text = desc or title
+        if not title:
+            continue
+        ident = guid or link or hashlib.sha1(f"{title}|{t}".encode("utf-8")).hexdigest()[:20]
+        out.append({"id": f"{src}:{ident}", "t": float(t), "title": title, "link": link,
+                    "text": _clean(text, TEXT_MAX)})
+    out.sort(key=lambda i: i["t"], reverse=True)
+    return out
+
+
+def _norm_source(source: Any) -> str:
+    s = str(source or "").strip().lower().replace(" ", "")
+    if s in ("headlines", "headline", "fj", "financialjuice", "juice", "rss"):
+        return "headlines"
+    if s in ("trump", "truth", "truthsocial", "trumpstruth"):
+        return "trump"
+    if s in ("calendar", "kalender", "ff", "forexfactory"):
+        return "calendar"
+    return s
+
+
+# =============================================================================
+#  Einstellungen (tolerant aus Config / Getter / dict)
+# =============================================================================
+class NewsSettings(NamedTuple):
+    enabled: bool = True
+    calendar: bool = True
+    headlines: bool = True
+    trump: bool = True
+    blackout_before_min: float = 15.0
+    blackout_after_min: float = 30.0
+    close_before_high: bool = True
+    trump_pause_min: float = 20.0
+
+
+def _as_bool(value: Any, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    s = str(value).strip().lower()
+    if s in ("1", "true", "yes", "y", "on", "ja", "an"):
+        return True
+    if s in ("0", "false", "no", "n", "off", "nein", "aus"):
+        return False
+    return default
+
+
+def _as_float(value: Any, default: float, lo: float = 0.0, hi: float = 240.0) -> float:
+    if value is None or value == "":
+        return default
+    try:
+        number = float(str(value).replace(",", ".")) if isinstance(value, str) else float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(number):
+        return default
+    return min(hi, max(lo, number))
+
+
+def _cfg_value(cfg: Any, name: str) -> Any:
+    if cfg is None:
+        return None
+    if isinstance(cfg, dict):
+        for key in (name, name.upper()):
+            if key in cfg:
+                return cfg[key]
+        env = cfg.get("env")
+        if isinstance(env, dict):
+            return env.get(name.upper(), env.get(name))
+        return None
+    return getattr(cfg, name, None)
+
+
+def settings_from(cfg: Any) -> NewsSettings:
+    d = NewsSettings()
+    return NewsSettings(
+        enabled=_as_bool(_cfg_value(cfg, "news_enabled"), d.enabled),
+        calendar=_as_bool(_cfg_value(cfg, "news_calendar"), d.calendar),
+        headlines=_as_bool(_cfg_value(cfg, "news_headlines"), d.headlines),
+        trump=_as_bool(_cfg_value(cfg, "news_trump"), d.trump),
+        blackout_before_min=_as_float(_cfg_value(cfg, "news_blackout_before_min"), d.blackout_before_min),
+        blackout_after_min=_as_float(_cfg_value(cfg, "news_blackout_after_min"), d.blackout_after_min),
+        close_before_high=_as_bool(_cfg_value(cfg, "news_close_before_high"), d.close_before_high),
+        trump_pause_min=_as_float(_cfg_value(cfg, "news_trump_pause_min"), d.trump_pause_min),
+    )
+
+
+# =============================================================================
+#  NewsMonitor
+# =============================================================================
+class _SourceState:
+    def __init__(self, key: str) -> None:
+        self.key = key
+        self.ok = False
+        self.ok_at: Optional[float] = None       # Unix-Zeit des letzten erfolgreichen Abrufs
+        self.attempt_at: Optional[float] = None
+        self.attempted = False                   # seit Start mindestens ein Abrufversuch
+        self.from_cache = False
+        self.error = ""
+        self.fails = 0
+        self.next_due = 0.0                      # time.monotonic()
+        self.last_attempt_mono: Optional[float] = None
+        self.busy = False                        # Abruf läuft gerade
+        self.last_status = 0
+
+
+@dataclass
+class _Cond:
+    rank: int            # 1 = VORSICHT, 2 = STOPP
+    prio: int            # kleiner = wichtiger (bei gleicher Stufe)
+    reason: str
+    until: Optional[float]
+    kind: str
+
+
+class NewsMonitor:
+    """Holt Kalender, FinancialJuice und Trump-Posts im Hintergrund und bewertet die Lage.
+
+    cfg: Config-Objekt, Getter (``lambda: runtime.cfg``) oder dict; gelesen werden (tolerant,
+    fehlende Felder = Standard) news_enabled, news_calendar, news_headlines, news_trump,
+    news_blackout_before_min, news_blackout_after_min, news_close_before_high, news_trump_pause_min.
+    enabled/calendar/headlines/trump: optionale feste Overrides (None = aus cfg).
+    Keine Methode wirft Ausnahmen in den Aufrufer (außer bei Programmierfehlern in Tests)."""
+
+    def __init__(self, cfg: Any = None, data_dir: Any = None, *,
+                 enabled: Optional[bool] = None, calendar: Optional[bool] = None,
+                 headlines: Optional[bool] = None, trump: Optional[bool] = None,
+                 urls: Optional[Dict[str, str]] = None, cache_name: str = CACHE_NAME,
+                 load_cache: bool = True) -> None:
+        self._cfg_src = cfg
+        self.data_dir: Optional[Path] = Path(data_dir) if data_dir is not None else None
+        self.cache_path: Optional[Path] = (self.data_dir / cache_name) if self.data_dir is not None else None
+        self._overrides = {"enabled": enabled, "calendar": calendar, "headlines": headlines, "trump": trump}
+        self.urls: Dict[str, str] = dict(DEFAULT_URLS)
+        if urls:
+            self.urls.update({k: v for k, v in urls.items() if v})
+
+        self._st: Dict[str, _SourceState] = {k: _SourceState(k) for k in SOURCES}
+        self._cal_parts: Dict[str, Dict[str, Any]] = {}
+        self._events: List[Dict[str, Any]] = []
+        self._items: Dict[str, Dict[str, Dict[str, Any]]] = {"headlines": {}, "trump": {}}
+        self._sorted: Dict[str, List[Dict[str, Any]]] = {"headlines": [], "trump": []}
+        self._version = 0
+        self._memo: Optional[Tuple[Any, NewsAssessment]] = None
+        self._last_level: Optional[str] = None
+        self._assess_error_logged = False
+
+        self._running = False
+        self._tasks: Dict[str, "asyncio.Task[Any]"] = {}
+        self._session: Any = None
+        self._ssl: Any = None
+        self._validators: Dict[str, Dict[str, str]] = {}   # url -> ETag/Last-Modified
+        self._next_week_due = 0.0
+        self._dirty = False
+
+        if load_cache:
+            self.load_cache()
+
+    # ------------------------------------------------------------------ Einstellungen
+    def _cfg(self) -> Any:
+        src = self._cfg_src
+        if callable(src) and not isinstance(src, dict):
+            try:
+                return src()
+            except Exception:
+                return None
+        return src
+
+    def settings(self) -> NewsSettings:
+        s = settings_from(self._cfg())
+        o = self._overrides
+        return s._replace(
+            enabled=s.enabled if o["enabled"] is None else bool(o["enabled"]),
+            calendar=s.calendar if o["calendar"] is None else bool(o["calendar"]),
+            headlines=s.headlines if o["headlines"] is None else bool(o["headlines"]),
+            trump=s.trump if o["trump"] is None else bool(o["trump"]),
+        )
+
+    def _source_enabled(self, key: str, s: Optional[NewsSettings] = None) -> bool:
+        s = s or self.settings()
+        return bool(s.enabled and getattr(s, key))
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    # ------------------------------------------------------------------ Daten einspielen
+    def ingest_calendar(self, json_list: Any, fetched_at: Optional[float] = None, part: str = "thisweek") -> int:
+        """Kalender-Rohdaten (Liste/JSON-Text) übernehmen. Rückgabe: Anzahl Termine, -1 bei Fehler."""
+        fetched = float(fetched_at) if fetched_at is not None else time.time()
+        st = self._st["calendar"]
+        try:
+            events = parse_calendar(json_list)
+        except Exception as exc:
+            if part == "thisweek":
+                st.ok = False
+                st.error = "Ungültige Kalenderdaten"
+            self._bump()
+            log.debug("Kalender (%s) nicht lesbar: %r", part, exc)
+            return -1
+        old = (self._cal_parts.get(part) or {}).get("events")
+        changed = old != events
+        self._cal_parts[part] = {"fetched_at": fetched, "events": events}
+        if changed:
+            self._rebuild_events()
+        if part == "thisweek":
+            st.ok = True
+            st.ok_at = fetched
+            st.error = ""
+            st.from_cache = False
+        self._bump(dirty=changed)
+        self.save_cache()
+        return len(events)
+
+    def ingest_rss(self, source: str, xml_text: Any, fetched_at: Optional[float] = None) -> int:
+        """RSS-Rohdaten übernehmen (source: "headlines"/"financialjuice" oder "trump").
+        Rückgabe: Anzahl Einträge im Feed, -1 bei Fehler."""
+        src = _norm_source(source)
+        if src not in ("headlines", "trump"):
+            log.debug("ingest_rss: unbekannte Quelle %r", source)
+            return -1
+        fetched = float(fetched_at) if fetched_at is not None else time.time()
+        st = self._st[src]
+        try:
+            items = parse_rss(xml_text, src, fetched)
+        except Exception as exc:
+            st.ok = False
+            st.error = "Ungültiger Feed"
+            self._bump()
+            log.debug("Feed %s nicht lesbar: %r", src, exc)
+            return -1
+        added = self._merge_items(src, items, fetched)
+        st.ok = True
+        st.ok_at = fetched
+        st.error = ""
+        st.from_cache = False
+        self._bump(dirty=added > 0)
+        self.save_cache()
+        return len(items)
+
+    def _merge_items(self, src: str, items: Iterable[Dict[str, Any]], ref_time: float) -> int:
+        store = self._items[src]
+        added = 0
+        for raw in items:
+            ident = raw.get("id")
+            if not ident or ident in store:
+                continue
+            item = dict(raw)
+            c = classify(item.get("text") or item.get("title") or "", src, title=item.get("title"))
+            item.update(source=src, impact=c.impact, bias=c.bias, tags=c.tags, severe=c.severe,
+                        market_tags=c.market_tags, trump_post=c.trump_post)
+            store[ident] = item
+            added += 1
+        # aufräumen: zu alte / zu viele Einträge
+        horizon = ref_time - MAX_ITEM_AGE_SEC
+        ordered = sorted((i for i in store.values() if i["t"] >= horizon), key=lambda i: i["t"], reverse=True)
+        ordered = ordered[: MAX_ITEMS[src]]
+        self._items[src] = {i["id"]: i for i in ordered}
+        self._sorted[src] = ordered
+        return added
+
+    def _rebuild_events(self) -> None:
+        seen = set()
+        merged: List[Dict[str, Any]] = []
+        for part in ("thisweek", "nextweek"):
+            for ev in (self._cal_parts.get(part) or {}).get("events", []):
+                key = (int(ev["t"]), ev["title"], ev["country"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                merged.append(ev)
+        merged.sort(key=lambda e: e["t"])
+        self._events = merged
+
+    def _bump(self, dirty: bool = False) -> None:
+        self._version += 1
+        self._memo = None
+        if dirty:
+            self._dirty = True
+
+    # ------------------------------------------------------------------ Cache
+    def load_cache(self) -> bool:
+        if self.cache_path is None:
+            return False
+        try:
+            data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("version") != CACHE_VERSION:
+                return False
+        except FileNotFoundError:
+            return False
+        except Exception as exc:
+            log.debug("News-Cache nicht lesbar: %r", exc)
+            return False
+        try:
+            cal = data.get("calendar") or {}
+            parts = cal.get("parts") or {}
+            for part, payload in parts.items():
+                if part not in ("thisweek", "nextweek") or not isinstance(payload, dict):
+                    continue
+                events = [e for e in payload.get("events", []) if isinstance(e, dict)
+                          and isinstance(e.get("t"), (int, float)) and e.get("title")]
+                for e in events:
+                    e.setdefault("country", "")
+                    e.setdefault("impact", "")
+                    e.setdefault("forecast", "")
+                    e.setdefault("previous", "")
+                self._cal_parts[part] = {"fetched_at": float(payload.get("fetched_at") or 0.0), "events": events}
+            self._rebuild_events()
+            if isinstance(cal.get("ok_at"), (int, float)):
+                self._st["calendar"].ok_at = float(cal["ok_at"])
+                self._st["calendar"].from_cache = True
+            for src in ("headlines", "trump"):
+                block = data.get(src) or {}
+                items = []
+                for raw in block.get("items", []):
+                    if not isinstance(raw, dict) or not raw.get("id") or not isinstance(raw.get("t"), (int, float)):
+                        continue
+                    items.append({"id": str(raw["id"]), "t": float(raw["t"]), "title": _clean(raw.get("title")),
+                                  "link": _safe_link(raw.get("link")), "text": _clean(raw.get("text"), TEXT_MAX)})
+                ref = max([i["t"] for i in items] + [float(block.get("ok_at") or 0.0)]) if items else time.time()
+                self._merge_items(src, items, ref)
+                if isinstance(block.get("ok_at"), (int, float)):
+                    self._st[src].ok_at = float(block["ok_at"])
+                    self._st[src].from_cache = True
+            self._bump()
+            return True
+        except Exception as exc:
+            log.debug("News-Cache unvollständig: %r", exc)
+            return False
+
+    def save_cache(self) -> bool:
+        if self.cache_path is None or not self._dirty:
+            return False
+        try:
+            data = {
+                "version": CACHE_VERSION,
+                "saved_at": time.time(),
+                "calendar": {"ok_at": self._st["calendar"].ok_at, "parts": self._cal_parts},
+            }
+            for src in ("headlines", "trump"):
+                data[src] = {
+                    "ok_at": self._st[src].ok_at,
+                    "items": [{k: i.get(k) for k in ("id", "t", "title", "link", "text")} for i in self._sorted[src]],
+                }
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.cache_path.with_name(self.cache_path.name + ".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            os.replace(str(tmp), str(self.cache_path))
+            self._dirty = False
+            return True
+        except Exception as exc:
+            log.debug("News-Cache nicht speicherbar: %r", exc)
+            return False
+
+    # ------------------------------------------------------------------ Bewertung
+    def assess(self, now: Optional[float] = None) -> NewsAssessment:
+        """Nachrichtenlage zum Zeitpunkt now (Unix-Sekunden, UTC). Wirft nie.
+        Ergebnis wird pro Sekunde gecacht (billig genug für jeden Tick)."""
+        if now is None:
+            now = time.time()
+        try:
+            now = float(now)
+            s = self.settings()
+            key = (math.floor(now), self._version, s, self._running)
+            memo = self._memo
+            if memo is not None and memo[0] == key:
+                return memo[1]
+            result = self._assess(now, s)
+            self._memo = (key, result)
+            self._log_transition(result, now)
+            return result
+        except Exception as exc:  # pragma: no cover - Sicherheitsnetz
+            if not self._assess_error_logged:
+                self._assess_error_logged = True
+                log.error("News-Auswertung fehlgeschlagen: %r", exc)
+            return NewsAssessment(level="VORSICHT", reason="News-Auswertung gestört – vorsichtshalber VORSICHT",
+                                  risk_mult=RISK_MULT["VORSICHT"], computed_at=time.time())
+
+    def _log_transition(self, res: NewsAssessment, now: float) -> None:
+        if abs(now - time.time()) > 300:         # Tests/Backtests mit fremder Zeit nicht loggen
+            return
+        if res.level != self._last_level:
+            if self._last_level is not None or res.level != "NORMAL":
+                log.info("News-Lage: %s – %s", res.level, res.reason)
+            self._last_level = res.level
+
+    def _assess(self, now: float, s: NewsSettings) -> NewsAssessment:
+        sources = self._sources_info(now, s)
+        if not s.enabled:
+            return NewsAssessment(level="NORMAL", reason="News-Filter ausgeschaltet", bias=0.0, risk_mult=1.0,
+                                  sources=sources, enabled=False, computed_at=now)
+        conds: List[_Cond] = []
+        close_ev: Optional[Dict[str, Any]] = None
+        before = s.blackout_before_min * 60.0
+        after = s.blackout_after_min * 60.0
+        med = MEDIUM_EVENT_WINDOW_MIN * 60.0
+
+        # --- Wirtschaftskalender -------------------------------------------------
+        if s.calendar:
+            window = (now - max(after, med) - 1.0, now + max(before, med, CLOSE_BEFORE_SEC) + 1.0)
+            for ev in self._relevant_events(*window):
+                dt = ev["t"] - now                      # > 0: Termin liegt in der Zukunft
+                name = event_title_de(ev["title"], ev["country"])
+                if ev["impact"] == "High":
+                    if -after <= dt <= before:
+                        conds.append(_Cond(2, 0, self._event_reason(name, dt, after), ev["t"] + after, "calendar"))
+                    if s.close_before_high and 0.0 <= dt <= CLOSE_BEFORE_SEC:
+                        if close_ev is None or ev["t"] < close_ev["t"]:
+                            close_ev = ev
+                elif ev["impact"] == "Medium":
+                    if -med <= dt <= med:
+                        txt = self._event_reason(name, dt, med, "Vorsicht") + " (mittlere Bedeutung)"
+                        conds.append(_Cond(1, 1, txt, ev["t"] + med, "calendar_medium"))
+            if self._calendar_stale(now):
+                conds.append(_Cond(1, 9, "Wirtschaftskalender nicht erreichbar", None, "calendar_stale"))
+
+        # --- Schlagzeilen (FinancialJuice) ---------------------------------------
+        if s.headlines:
+            conds.extend(self._headline_conds(now))
+
+        # --- Trump-Posts ----------------------------------------------------------
+        pause = s.trump_pause_min * 60.0
+        if pause > 0:
+            posts: List[Dict[str, Any]] = []
+            if s.trump:
+                posts.extend(self._recent("trump", now, pause))
+            if s.headlines:
+                posts.extend(i for i in self._recent("headlines", now, pause) if i.get("trump_post"))
+            stop_posts = [p for p in posts if p.get("market_tags")]
+            if stop_posts:
+                p = max(stop_posts, key=lambda i: i["t"])
+                age = max(0.0, now - p["t"])
+                conds.append(_Cond(2, 2, f"Trump-Post {_ago(age)}: {', '.join(p['market_tags'][:3])}",
+                                   max(i["t"] for i in stop_posts) + pause, "trump_market"))
+            if posts:
+                p = max(posts, key=lambda i: i["t"])
+                age = max(0.0, now - p["t"])
+                conds.append(_Cond(1, 3, f"Trump-Post {_ago(age)}", p["t"] + pause, "trump"))
+
+        # --- zusammenführen -------------------------------------------------------
+        rank = max([c.rank for c in conds], default=0)
+        level = LEVELS[rank]
+        top = sorted((c for c in conds if c.rank == rank), key=lambda c: (c.prio, -(c.until or now)))
+        ordered = sorted(conds, key=lambda c: (-c.rank, c.prio, -(c.until or now)))
+        reasons: List[str] = []
+        for c in ordered:
+            if c.reason not in reasons:
+                reasons.append(c.reason)
+        if top:
+            reason = top[0].reason
+            untils = [c.until for c in top if c.until is not None]
+            until: Optional[float] = max(untils) if untils else None
+        else:
+            reason = self._calm_reason(now, s)
+            until = None
+
+        res = NewsAssessment(
+            level=level,
+            reason=reason,
+            bias=self._bias(now, s),
+            risk_mult=RISK_MULT[level],
+            close_positions=close_ev is not None,
+            upcoming=self._upcoming(now, s),
+            headlines=self._headline_list(now, s),
+            sources=sources,
+            reasons=reasons[:6],
+            until=until,
+            enabled=True,
+            computed_at=now,
+        )
+        if close_ev is not None:
+            res.close_key = f"{_iso(close_ev['t'])}|{close_ev['country']}|{close_ev['title']}"
+            res.close_reason = f"News: {event_title_de(close_ev['title'], close_ev['country'])}"
+        return res
+
+    @staticmethod
+    def _event_reason(name: str, dt: float, after: float, word: str = "Pause") -> str:
+        if dt > 0:
+            return f"{name} in {_fmt_dur(dt)}"
+        if dt == 0:
+            return f"{name} jetzt"
+        rest = after + dt
+        return f"{name} {_ago(-dt)} – {word} noch {_fmt_dur(rest)}"
+
+    def _calm_reason(self, now: float, s: NewsSettings) -> str:
+        if s.calendar:
+            for ev in self._relevant_events(now, now + 12 * 3600.0):
+                if ev["impact"] == "High":
+                    name = event_title_de(ev["title"], ev["country"])
+                    return f"Ruhige Nachrichtenlage – nächster wichtiger Termin: {name} in {_fmt_dur(ev['t'] - now)}"
+        return "Ruhige Nachrichtenlage"
+
+    def _relevant_events(self, t_from: float, t_to: float) -> List[Dict[str, Any]]:
+        return [ev for ev in self._events
+                if t_from <= ev["t"] <= t_to and str(ev["country"]).upper() in RELEVANT_COUNTRIES
+                and ev["impact"] in ("High", "Medium")]
+
+    def _recent(self, src: str, now: float, max_age: float) -> List[Dict[str, Any]]:
+        """Einträge mit Alter < max_age (Zeitstempel bis 2 Min in der Zukunft zählen als 'jetzt')."""
+        out = []
+        for item in self._sorted[src]:            # neueste zuerst
+            t = item["t"]
+            if t > now + FUTURE_TOLERANCE_SEC:
+                continue
+            if now - t >= max_age:
+                break
+            out.append(item)
+        return out
+
+    def _headline_conds(self, now: float) -> List[_Cond]:
+        conds: List[_Cond] = []
+        stop_win = HEADLINE_STOP_MIN * 60.0
+        burst_win = HEADLINE_BURST_WINDOW_MIN * 60.0
+        # Für den Burst auch Schlagzeilen kurz vor dem STOPP-Fenster ansehen
+        recent = [i for i in self._recent("headlines", now, stop_win + burst_win) if i["impact"] == "high"]
+        if not recent:
+            return conds
+        # 1) Eilmeldung / Krieg / Angriff: STOPP 15 Min
+        severe = [i for i in recent if i.get("severe") and now - i["t"] < stop_win]
+        if severe:
+            i = severe[0]                          # neueste
+            age = max(0.0, now - i["t"])
+            label = "Eilmeldung" if "Eilmeldung" in i.get("tags", []) else "Krisen-Meldung"
+            until = max(x["t"] for x in severe) + stop_win
+            conds.append(_Cond(2, 1, f"{label} {_ago(age)}: {_clean(i['title'], 90)} – Pause noch "
+                                     f"{_fmt_dur(until - now)}", until, "headline_severe"))
+        # 2) >= 2 wichtige Schlagzeilen innerhalb von < 5 Min: STOPP 15 Min ab der zweiten
+        asc = sorted(recent, key=lambda i: i["t"])
+        trigger: Optional[float] = None
+        for j, item in enumerate(asc):
+            tj = item["t"]
+            n = sum(1 for k in range(j) if tj - asc[k]["t"] < burst_win) + 1
+            if n >= 2 and now - tj < stop_win:
+                trigger = tj
+        if trigger is not None:
+            until = trigger + stop_win
+            conds.append(_Cond(2, 3, f"Mehrere wichtige Schlagzeilen kurz hintereinander – Pause noch "
+                                     f"{_fmt_dur(until - now)}", until, "headline_burst"))
+        # 3) wichtige Schlagzeile < 10 Min: VORSICHT
+        caution = [i for i in recent if now - i["t"] < HEADLINE_CAUTION_MIN * 60.0]
+        if caution:
+            i = caution[0]
+            age = max(0.0, now - i["t"])
+            conds.append(_Cond(1, 2, f"Wichtige Schlagzeile {_ago(age)}: {_clean(i['title'], 90)}",
+                               i["t"] + HEADLINE_CAUTION_MIN * 60.0, "headline"))
+        return conds
+
+    def _calendar_stale(self, now: float) -> bool:
+        st = self._st["calendar"]
+        fresh = st.ok_at is not None and (now - st.ok_at) <= CALENDAR_STALE_SEC
+        if fresh:
+            return False
+        if self._events:
+            lo = self._events[0]["t"] - CALENDAR_COVER_MARGIN_SEC
+            hi = self._events[-1]["t"] + CALENDAR_COVER_MARGIN_SEC
+            if lo <= now <= hi:
+                return False                     # Cache deckt "jetzt" ab
+            return True
+        if self._running and not st.attempted:
+            return False                         # erster Abruf läuft gerade
+        return True
+
+    def _bias(self, now: float, s: NewsSettings) -> float:
+        num = 0.0
+        den = 0.0
+        max_age = BIAS_MAX_AGE_MIN * 60.0
+        for src in ("headlines", "trump"):
+            if not getattr(s, src):
+                continue
+            for item in self._recent(src, now, max_age):
+                b = item.get("bias") or 0
+                if not b:
+                    continue
+                age_min = max(0.0, now - item["t"]) / 60.0
+                w = IMPACT_WEIGHT.get(item.get("impact"), 0.3) * 0.5 ** (age_min / BIAS_HALF_LIFE_MIN)
+                num += b * w
+                den += w
+        if den <= 0:
+            return 0.0
+        value = num / max(1.0, den)
+        return round(max(-1.0, min(1.0, value)), 3)
+
+    def _upcoming(self, now: float, s: NewsSettings) -> List[Dict[str, Any]]:
+        if not s.calendar:
+            return []
+        after = s.blackout_after_min * 60.0
+        before = s.blackout_before_min * 60.0
+        med = MEDIUM_EVENT_WINDOW_MIN * 60.0
+        out = []
+        for ev in self._relevant_events(now - max(after, med), now + UPCOMING_HORIZON_SEC):
+            dt = ev["t"] - now
+            if ev["impact"] == "High":
+                if dt < -after:
+                    continue
+                active = -after <= dt <= before
+            else:
+                if dt < -med:
+                    continue
+                active = -med <= dt <= med
+            minutes = int(math.ceil(dt / 60.0 - 1e-9)) if dt >= 0 else -int(math.floor(-dt / 60.0 + 1e-9))
+            out.append({
+                "time": _iso(ev["t"]),
+                "title": ev["title"],
+                "title_de": event_title_de(ev["title"], ev["country"]),
+                "country": ev["country"],
+                "impact": ev["impact"],
+                "minutes": minutes,
+                "active": active,
+                "forecast": ev.get("forecast", ""),
+                "previous": ev.get("previous", ""),
+            })
+            if len(out) >= UPCOMING_MAX:
+                break
+        return out
+
+    def _headline_list(self, now: float, s: NewsSettings) -> List[Dict[str, Any]]:
+        items: List[Dict[str, Any]] = []
+        limit = now + FUTURE_TOLERANCE_SEC          # nichts "aus der Zukunft" (Tests/Backtests)
+        for src in ("headlines", "trump"):
+            if getattr(s, src):
+                items.extend([i for i in self._sorted[src] if i["t"] <= limit][:HEADLINES_MAX])
+        items.sort(key=lambda i: i["t"], reverse=True)
+        out = []
+        for i in items[:HEADLINES_MAX]:
+            out.append({
+                "time": _iso(i["t"]),
+                "source": "Trump" if i["source"] == "trump" else "FinancialJuice",
+                "title": i["title"],
+                "impact": i["impact"],
+                "bias": int(i.get("bias") or 0),
+                "tags": list(i.get("tags") or []),
+                "link": i.get("link") or "",
+                "minutes_ago": max(0, int((now - i["t"]) // 60)),
+                "id": i["id"],
+            })
+        return out
+
+    def _sources_info(self, now: float, s: NewsSettings) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        for key in SOURCES:
+            st = self._st[key]
+            enabled = bool(s.enabled and getattr(s, key))
+            count = len(self._events) if key == "calendar" else len(self._sorted[key])
+            if not enabled:
+                state, ok, err = "off", False, "ausgeschaltet"
+            elif st.ok:
+                state, ok, err = "ok", True, ""
+            elif st.attempted and st.error:
+                state, ok = "error", False
+                err = st.error + (" – zeige gespeicherte Daten" if count else "")
+            elif self._running and not st.attempted:
+                state, ok, err = "loading", False, "lädt …"
+            elif count and st.from_cache:
+                state, ok, err = "cached", False, "gespeicherte Daten (noch nicht aktualisiert)"
+            elif st.error:
+                state, ok, err = "error", False, st.error
+            else:
+                state, ok, err = "error", False, "keine Daten"
+            if key == "calendar" and enabled and self._calendar_stale(now):
+                ok = False
+                state = "error"
+                err = err or "Wirtschaftskalender nicht erreichbar"
+            out[key] = {"ok": ok, "updated": _iso(st.ok_at), "error": err, "enabled": enabled,
+                        "state": state, "count": count, "label": SOURCE_LABELS[key]}
+        return out
+
+    def snapshot(self, now: Optional[float] = None) -> Dict[str, Any]:
+        """JSON-taugliches dict für den App-Snapshot ("news"). Wirft nie."""
+        if now is None:
+            now = time.time()
+        try:
+            a = self.assess(now)
+            d = a.to_dict()
+            d["note"] = ("Grobe Stichwort-Auswertung inoffizieller Quellen – keine Garantie, "
+                         "Meldungen können verzögert sein.")
+            return d
+        except Exception as exc:  # pragma: no cover - Sicherheitsnetz
+            log.debug("News-Snapshot fehlgeschlagen: %r", exc)
+            return {"enabled": True, "level": "VORSICHT", "reason": "News-Daten nicht verfügbar", "reasons": [],
+                    "bias": 0.0, "bias_text": bias_text(0.0), "risk_mult": 0.5, "close_positions": False,
+                    "until": None, "sources": {}, "upcoming": [], "headlines": [], "note": ""}
+
+    # ------------------------------------------------------------------ Netzwerk
+    async def start(self) -> None:
+        """Hintergrund-Abruf starten (idempotent). Wirft nie."""
+        if self._running:
+            return
+        try:
+            await self._ensure_session()
+        except Exception as exc:
+            for st in self._st.values():
+                st.error = "HTTP-Client nicht verfügbar"
+            log.error("News: HTTP-Client nicht verfügbar (%r) – News-Abruf aus", exc)
+            self._bump()
+            return
+        self._running = True
+        now, mono = time.time(), time.monotonic()
+        for key, st in self._st.items():
+            st.attempted = False
+            st.fails = 0
+            st.next_due = mono
+            # Kurz zuvor (auch vor einem Neustart, siehe Cache) erfolgreich geladen? Dann nicht sofort
+            # erneut fragen – FinancialJuice antwortet sonst mit HTTP 429.
+            since = None if st.ok_at is None else now - st.ok_at
+            if since is not None and 0.0 <= since < POLL_INTERVAL_SEC[key]:
+                st.next_due = mono + (POLL_INTERVAL_SEC[key] - since)
+                st.ok = True
+                st.error = ""
+        self._bump()
+        for key in SOURCES:
+            self._tasks[key] = asyncio.ensure_future(self._source_loop(key))
+        log.debug("News-Monitor gestartet")
+
+    async def stop(self) -> None:
+        """Abruf beenden, Session schließen, Cache sichern. Idempotent, wirft nie."""
+        self._running = False
+        tasks = list(self._tasks.values())
+        self._tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            try:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            except Exception:
+                pass
+        session, self._session = self._session, None
+        if session is not None:
+            try:
+                await session.close()
+            except Exception:
+                pass
+        self.save_cache()
+        self._bump()
+
+    async def refresh(self, sources: Optional[Iterable[str]] = None, force: bool = False) -> Dict[str, bool]:
+        """Eingeschaltete Quellen sofort einmal abrufen (unabhängig vom normalen Intervall).
+        Ohne force wird eine Quelle übersprungen, deren letzter Versuch < 60 s her ist (Schutz vor
+        HTTP 429 bei wiederholtem Klicken). Rückgabe {quelle: ok}. Wirft nie."""
+        result: Dict[str, bool] = {}
+        try:
+            await self._ensure_session()
+        except Exception as exc:
+            log.debug("News refresh: kein HTTP-Client: %r", exc)
+            return {k: False for k in (sources or SOURCES)}
+        keys = [_norm_source(k) for k in (sources or SOURCES)]
+        s = self.settings()
+        for key in keys:
+            if key not in SOURCES or not self._source_enabled(key, s):
+                continue
+            st = self._st[key]
+            recent = st.last_attempt_mono is not None and time.monotonic() - st.last_attempt_mono < MIN_GAP_SEC
+            if st.busy or (recent and not force):
+                result[key] = st.ok
+                continue
+            result[key] = await self._poll(key)
+        return result
+
+    async def _ensure_session(self) -> None:
+        if self._session is not None and not getattr(self._session, "closed", False):
+            return
+        import aiohttp  # lokal: news.py bleibt ohne aiohttp importierbar (Backtests)
+
+        if self._ssl is None:
+            self._ssl = _make_ssl_context()
+        timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SEC, connect=HTTP_TIMEOUT_SEC)
+        self._session = aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": USER_AGENT},
+                                              trust_env=True)
+
+    async def _source_loop(self, key: str) -> None:
+        st = self._st[key]
+        while True:
+            try:
+                if self._source_enabled(key):
+                    if time.monotonic() >= st.next_due:
+                        await self._poll(key)
+                    wait = min(5.0, max(0.5, st.next_due - time.monotonic()))
+                else:
+                    wait = 5.0
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # pragma: no cover - Sicherheitsnetz
+                log.debug("News-Schleife %s: %r", key, exc)
+                st.next_due = time.monotonic() + MIN_GAP_SEC
+                wait = 5.0
+            await asyncio.sleep(wait)
+
+    async def _poll(self, key: str) -> bool:
+        st = self._st[key]
+        if st.busy:                                  # nie zwei Abrufe derselben Quelle gleichzeitig
+            return st.ok
+        st.busy = True
+        try:
+            return await self._poll_inner(key, st)
+        finally:
+            st.busy = False
+
+    async def _poll_inner(self, key: str, st: _SourceState) -> bool:
+        st.attempted = True
+        st.attempt_at = time.time()
+        st.last_attempt_mono = time.monotonic()
+        status = 0
+        try:
+            if key == "calendar":
+                status, body = await self._get(self.urls["calendar"], "application/json, */*;q=0.5")
+                if status == 200:
+                    if self.ingest_calendar(body, time.time(), part="thisweek") < 0:
+                        raise _FeedError("Ungültige Kalenderdaten")
+                await self._poll_next_week()
+            else:
+                status, body = await self._get(
+                    self.urls[key], "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.5")
+                if status == 200:
+                    if self.ingest_rss(key, body, time.time()) < 0:
+                        raise _FeedError("Ungültiger Feed")
+            if status == 304:                        # unverändert -> Daten sind aktuell
+                st.ok_at = time.time()
+            was_failing = st.fails > 0
+            st.ok = True
+            st.error = ""
+            st.fails = 0
+            st.last_status = status
+            st.next_due = time.monotonic() + max(MIN_GAP_SEC, POLL_INTERVAL_SEC[key])
+            if was_failing:
+                log.info("News-Quelle %s wieder erreichbar", SOURCE_LABELS[key])
+            self._bump()
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            st.fails += 1
+            st.ok = False
+            st.error = _describe_error(exc)
+            code = getattr(exc, "status", 0) or status
+            st.last_status = code
+            delay = min(MAX_BACKOFF_SEC, MIN_GAP_SEC * (2 ** min(st.fails - 1, 4)))   # 60, 120, 240, 480, 600
+            if code in (403, 429):
+                delay = min(MAX_BACKOFF_SEC, max(2 * MIN_GAP_SEC, delay * 2))       # 120, 240, 480, 600
+                retry_after = getattr(exc, "retry_after", None)
+                if retry_after:                                                     # Server-Wunsch respektieren
+                    delay = max(delay, min(1800.0, float(retry_after)))
+            st.next_due = time.monotonic() + max(MIN_GAP_SEC, delay)
+            if st.fails == 1:
+                log.warning("News-Quelle %s nicht erreichbar (%s) – neuer Versuch in %d s, letzte Daten bleiben",
+                            SOURCE_LABELS[key], st.error, int(delay))
+            else:
+                log.debug("News-Quelle %s weiter gestört (%s, Versuch %d)", SOURCE_LABELS[key], st.error, st.fails)
+            self._bump()
+            return False
+
+    async def _poll_next_week(self) -> None:
+        """Folgewoche: optional, 404 ist normal. Fehler hier stören nie."""
+        if time.monotonic() < self._next_week_due:
+            return
+        self._next_week_due = time.monotonic() + NEXTWEEK_INTERVAL_SEC
+        try:
+            status, body = await self._get(self.urls["calendar_next"], "application/json, */*;q=0.5")
+            if status == 200:
+                self.ingest_calendar(body, time.time(), part="nextweek")   # Fehler hier egal
+            elif status == 404:
+                if self._cal_parts.pop("nextweek", None) is not None:
+                    self._rebuild_events()
+                    self._bump(dirty=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.debug("Kalender Folgewoche nicht abrufbar: %r", exc)
+
+    async def _get(self, url: str, accept: str) -> Tuple[int, bytes]:
+        """GET mit Timeout, Größenlimit und ETag/Last-Modified. 200/304/404 -> (status, body), sonst _FeedError."""
+        await self._ensure_session()
+        headers = {"Accept": accept}
+        validators = self._validators.get(url) or {}
+        if validators.get("etag"):
+            headers["If-None-Match"] = validators["etag"]
+        if validators.get("last_modified"):
+            headers["If-Modified-Since"] = validators["last_modified"]
+
+        async def _do() -> Tuple[int, bytes]:
+            async with self._session.get(url, headers=headers, ssl=self._ssl, allow_redirects=True) as resp:
+                status = resp.status
+                if status == 304:
+                    return status, b""
+                if status == 404:
+                    return status, b""
+                if status != 200:
+                    retry_after: Optional[float] = None
+                    try:
+                        retry_after = float(resp.headers.get("Retry-After", "") or 0) or None
+                    except ValueError:
+                        retry_after = None                     # HTTP-Datum statt Sekunden -> ignorieren
+                    if status == 429:
+                        raise _FeedError("Zu viele Anfragen (HTTP 429)", status, retry_after)
+                    raise _FeedError(f"HTTP {status}", status, retry_after)
+                chunks = []
+                size = 0
+                async for chunk in resp.content.iter_chunked(65536):
+                    size += len(chunk)
+                    if size > MAX_BYTES:
+                        raise _FeedError("Antwort zu groß")
+                    chunks.append(chunk)
+                etag = resp.headers.get("ETag")
+                last_mod = resp.headers.get("Last-Modified")
+                if etag or last_mod:
+                    self._validators[url] = {"etag": etag or "", "last_modified": last_mod or ""}
+                return status, b"".join(chunks)
+
+        status, body = await asyncio.wait_for(_do(), HTTP_TIMEOUT_SEC + 5.0)
+        if status == 404 and url != self.urls.get("calendar_next"):
+            raise _FeedError("HTTP 404 (Adresse nicht gefunden)", 404)
+        return status, body
+
+
+def _describe_error(exc: BaseException) -> str:
+    if isinstance(exc, _FeedError):
+        return str(exc)
+    if isinstance(exc, asyncio.TimeoutError):
+        return f"Zeitüberschreitung ({int(HTTP_TIMEOUT_SEC)} s)"
+    try:
+        import aiohttp
+
+        if isinstance(exc, aiohttp.ClientConnectorCertificateError):
+            return "Zertifikatsfehler (SSL)"
+        if isinstance(exc, aiohttp.ClientConnectorError):
+            return "Keine Verbindung"
+        if isinstance(exc, aiohttp.ClientError):
+            return "Übertragungsfehler"
+    except Exception:  # pragma: no cover
+        pass
+    if isinstance(exc, ssl.SSLError):
+        return "Zertifikatsfehler (SSL)"
+    if isinstance(exc, OSError):
+        return "Keine Verbindung"
+    return f"Fehler ({type(exc).__name__})"
+
+
+def _make_ssl_context() -> ssl.SSLContext:
+    """Standard-SSL-Kontext (Prüfung bleibt immer an). Falls Python keine CA-Zertifikate findet
+    (typisch für python.org-Installationen auf dem Mac), zusätzlich bekannte CA-Bündel laden."""
+    ctx = ssl.create_default_context()
+    try:
+        has_cas = ctx.cert_store_stats().get("x509_ca", 0) > 0
+    except Exception:
+        has_cas = True
+    if has_cas:
+        return ctx
+    candidates: List[str] = []
+    for mod in ("certifi", "pip._vendor.certifi"):
+        try:
+            module = __import__(mod, fromlist=["where"])
+            candidates.append(module.where())
+        except Exception:
+            continue
+    candidates += ["/etc/ssl/cert.pem", "/private/etc/ssl/cert.pem", "/opt/homebrew/etc/openssl@3/cert.pem",
+                   "/usr/local/etc/openssl@3/cert.pem", "/usr/local/etc/openssl/cert.pem",
+                   "/etc/ssl/certs/ca-certificates.crt"]
+    for path in candidates:
+        try:
+            if path and os.path.isfile(path):
+                ctx.load_verify_locations(cafile=path)
+                break
+        except Exception:
+            continue
+    return ctx
+
+
+__all__ = [
+    "NewsMonitor", "NewsAssessment", "NewsSettings", "Classification", "classify", "bias_text",
+    "parse_calendar", "parse_rss", "parse_iso_utc", "parse_rfc822_utc", "event_title_de", "html_to_text",
+    "settings_from", "DEFAULT_URLS", "USER_AGENT", "LEVELS", "RISK_MULT",
+]

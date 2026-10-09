@@ -11,6 +11,7 @@ verzerren.
   MinuteBars      M1-Kerzen aus Ticks: ATR (Wilder), Bollinger-Z, Efficiency Ratio
   SecondSampler   1-Sekunden-Stichproben: Volatilität und Momentum-Z-Score
   FeatureEngine   bündelt alles zu einem Merkmals-Snapshot pro Tick
+  TrendTracker    übergeordneter Trend (M5/M15-Kerzen aus M1/Ticks): EMA20 vs. EMA50 + Steigung
 """
 
 from __future__ import annotations
@@ -325,3 +326,124 @@ class FeatureEngine:
 
     def reset_window(self) -> None:
         self.extrema.reset()
+
+
+# =============================================================================
+#  Übergeordneter Trend (M5 / M15) für den TradeGovernor (guard.py)
+# =============================================================================
+class FrameTrend:
+    """Kerzen eines höheren Zeitrahmens (z. B. 15 Minuten) aus M1-Kerzen oder Ticks.
+
+    Pro abgeschlossener Kerze: EMA(fast) und EMA(slow) der Schlusskurse sowie
+    ATR(14, Wilder) als Maßstab. Klassifikation (bewusst einfache, feste Regeln -
+    nicht auf historische Daten optimiert):
+        UP    EMA20 > EMA50 + 0,25 x ATR, EMA20 steigt (über 3 Kerzen), Schluss > EMA50
+        DOWN  spiegelbildlich
+        FLAT  sonst
+    None, solange zu wenige Kerzen vorliegen (min_bars)."""
+
+    THRESH_ATR = 0.25
+    SLOPE_BARS = 3
+
+    def __init__(self, minutes: int, fast: int = 20, slow: int = 50, atr_period: int = 14,
+                 min_bars: int | None = None) -> None:
+        self.minutes = minutes
+        self.sec = minutes * 60
+        self.fast, self.slow, self.atr_period = fast, slow, atr_period
+        self.min_bars = min_bars if min_bars is not None else slow + 10
+        self._bucket: int | None = None
+        self._o = self._h = self._l = self._c = 0.0
+        self.ema_fast: float | None = None
+        self.ema_slow: float | None = None
+        self.atr: float | None = None
+        self.last_close: float | None = None
+        self._hist: deque[float] = deque(maxlen=self.SLOPE_BARS + 1)
+        self.n = 0
+
+    def add(self, t_sec: float, o: float, h: float, lo: float, c: float) -> None:
+        """Teil-Kerze (M1-Kerze oder Tick mit o=h=l=c) zum laufenden Zeitrahmen hinzufügen."""
+        bucket = int(t_sec) // self.sec
+        if self._bucket is None:
+            self._bucket, self._o, self._h, self._l, self._c = bucket, o, h, lo, c
+            return
+        if bucket != self._bucket:
+            if bucket < self._bucket:
+                return  # Daten aus der Vergangenheit ignorieren
+            self._close_bar()
+            self._bucket, self._o, self._h, self._l, self._c = bucket, o, h, lo, c
+            return
+        if h > self._h:
+            self._h = h
+        if lo < self._l:
+            self._l = lo
+        self._c = c
+
+    def _close_bar(self) -> None:
+        h, lo, c = self._h, self._l, self._c
+        pc = self.last_close
+        tr = h - lo if pc is None else max(h - lo, abs(h - pc), abs(lo - pc))
+        if self.atr is None:
+            self.atr = tr if tr > 0 else None
+        else:
+            self.atr += (tr - self.atr) / self.atr_period
+        af, as_ = 2.0 / (self.fast + 1), 2.0 / (self.slow + 1)
+        self.ema_fast = c if self.ema_fast is None else self.ema_fast + af * (c - self.ema_fast)
+        self.ema_slow = c if self.ema_slow is None else self.ema_slow + as_ * (c - self.ema_slow)
+        self._hist.append(self.ema_fast)
+        self.last_close = c
+        self.n += 1
+
+    @property
+    def ready(self) -> bool:
+        return self.n >= self.min_bars and self.ema_slow is not None and bool(self.atr)
+
+    def state(self) -> str | None:
+        if not self.ready:
+            return None
+        assert self.ema_fast is not None and self.ema_slow is not None and self.atr
+        diff = self.ema_fast - self.ema_slow
+        slope = self.ema_fast - self._hist[0] if len(self._hist) > self.SLOPE_BARS else 0.0
+        thr = self.THRESH_ATR * self.atr
+        c = self.last_close if self.last_close is not None else self.ema_fast
+        if diff > thr and slope > 0 and c > self.ema_slow:
+            return "UP"
+        if diff < -thr and slope < 0 and c < self.ema_slow:
+            return "DOWN"
+        return "FLAT"
+
+
+class TrendTracker:
+    """M5- und M15-Trend, gefüttert mit M1-Kerzen (seed) und danach mit Ticks (update).
+    Zeitbasis: Server-Zeit der Ticks/Kerzen (Stundenversatz des Brokers stört die
+    5/15-Minuten-Raster nicht)."""
+
+    def __init__(self, frames: tuple = (5, 15), fast: int = 20, slow: int = 50,
+                 min_bars: int | None = None) -> None:
+        self.frames = {int(m): FrameTrend(int(m), fast, slow, min_bars=min_bars) for m in frames}
+
+    def seed(self, rates: Iterable[Any]) -> int:
+        """rates: M1-Zeilen (time, open, high, low, close, ...) alt -> neu."""
+        n = 0
+        for r in rates:
+            if r is None:
+                continue
+            try:
+                t, o, h, lo, c = float(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4])
+            except (TypeError, ValueError, IndexError):
+                continue
+            for fr in self.frames.values():
+                fr.add(t, o, h, lo, c)
+            n += 1
+        return n
+
+    def update(self, t_ms: int, price: float) -> None:
+        t = t_ms / 1000.0
+        for fr in self.frames.values():
+            fr.add(t, price, price, price, price)
+
+    def state(self, minutes: int) -> str | None:
+        fr = self.frames.get(int(minutes))
+        return fr.state() if fr is not None else None
+
+    def states(self) -> dict:
+        return {f"m{m}": fr.state() for m, fr in sorted(self.frames.items())}
