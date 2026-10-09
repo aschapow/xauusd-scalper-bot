@@ -956,9 +956,32 @@ class MT5Bridge:
             break
         return outcome
 
-    async def ensure_protected(self, ticket: int, side: str, sl: float, tp: float) -> bool:
+    async def fallback_stops(self, pos: Any, sl_dist: float, tp_dist: float) -> tuple[float, float]:
+        """Ersatz-SL/TP für eine Position ohne Schutz: Abstand ab Einstieg, aber immer
+        mit Broker-Mindestabstand zum aktuellen Kurs (sonst lehnt MT5 die Stops ab).
+        (0, 0), wenn kein Kurs verfügbar ist."""
+        assert self.spec is not None
+        try:
+            tick = await self.tick()
+        except BridgeError:
+            tick = None
+        if tick is None or not tick.bid > 0 or not tick.ask > 0 or sl_dist <= 0 or tp_dist <= 0:
+            return 0.0, 0.0
+        gap = self.min_stop_distance(tick.ask - tick.bid)
+        if pos.type == C.POSITION_TYPE_BUY:
+            sl = min(pos.price_open - sl_dist, tick.bid - gap)
+            tp = max(pos.price_open + tp_dist, tick.bid + gap)
+        else:
+            sl = max(pos.price_open + sl_dist, tick.ask + gap)
+            tp = min(pos.price_open - tp_dist, tick.ask - gap)
+        sl, tp = self.norm_price(sl), self.norm_price(tp)
+        return (sl if sl > 0 else 0.0), (tp if tp > 0 else 0.0)
+
+    async def ensure_protected(self, ticket: int, side: str, sl: float, tp: float,
+                               sl_dist: float = 0.0, tp_dist: float = 0.0) -> bool:
         """Sicherheitsnetz: prüft, dass die Position SL UND TP trägt.
-        Fehlen sie, werden sie nachgesetzt; scheitert das, wird sofort geschlossen."""
+        Fehlen sie, werden sie nachgesetzt (sl/tp, sonst Ersatz aus sl_dist/tp_dist);
+        gibt es keinen gültigen Wert oder scheitert das Setzen, wird sofort geschlossen."""
         pos = None
         for _ in range(10):
             found = await self.call("positions_get", ticket=ticket)
@@ -977,7 +1000,17 @@ class MT5Bridge:
         if pos.sl > 0 and pos.tp > 0:
             return True
         log.error("Position #%d OHNE SL/TP entdeckt - setze Schutz nach ...", pos.ticket)
-        if await self.modify_sltp(pos.ticket, sl or pos.sl, tp or pos.tp) == C.TRADE_RETCODE_DONE:
+        new_sl = sl if sl and sl > 0 else pos.sl
+        new_tp = tp if tp and tp > 0 else pos.tp
+        if (not new_sl > 0 or not new_tp > 0) and sl_dist > 0 and tp_dist > 0:
+            fb_sl, fb_tp = await self.fallback_stops(pos, sl_dist, tp_dist)
+            new_sl = new_sl if new_sl > 0 else fb_sl
+            new_tp = new_tp if new_tp > 0 else fb_tp
+        # "SL/TP auf 0 setzen" ist KEIN Schutz - nur echte Werte zählen als Erfolg
+        if new_sl > 0 and new_tp > 0 and \
+                await self.modify_sltp(pos.ticket, new_sl, new_tp) == C.TRADE_RETCODE_DONE:
+            digits = self.spec.digits if self.spec else 2
+            log.warning("Schutz für #%d gesetzt: SL %.*f / TP %.*f", pos.ticket, digits, new_sl, digits, new_tp)
             return True
         log.critical("SL/TP konnten nicht gesetzt werden - schließe Position #%d SOFORT", pos.ticket)
         await self.close_position(pos)

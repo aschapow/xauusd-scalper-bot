@@ -263,6 +263,7 @@ class Features:
     spread_mean: float
     spread_z: float
     ready: bool
+    data_ready: bool = False   # Indikatoren aufgewärmt (nur das Breakout-Fenster evtl. noch nicht)
 
 
 class FeatureEngine:
@@ -317,6 +318,7 @@ class FeatureEngine:
             mom_z=self.sampler.mom_z, imb=self.imb.value or 0.0, imb_fast=self.imb_fast.value or 0.0,
             ema_fast=ef, ema_slow=es, spread_mean=s_mean, spread_z=spread_z,
             ready=warm and self.bars.ready and self.sampler.ready and atr > 0,
+            data_ready=self.bars.ready and self.sampler.ready and atr > 0,
         )
         self.last = f
         return f

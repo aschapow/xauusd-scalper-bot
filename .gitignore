@@ -5,3 +5,6 @@ __pycache__/
 logs/
 .cache/
 .mt5_paths
+# Desktop-App: lokale Einstellungen (settings.json)
+settings.json
+settings.json.tmp

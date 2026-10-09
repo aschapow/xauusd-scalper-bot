@@ -149,3 +149,17 @@ green " Einrichtung abgeschlossen!"
 green " Jetzt MetaTrader 5 öffnen, 'Algo Trading' einschalten und starten mit:"
 green "     bash start.sh"
 green "================================================================"
+
+# -----------------------------------------------------------------------------
+# Desktop-App (Doppelklick statt Terminal) anlegen. Ein Fehler hier ändert
+# nichts an der erfolgreichen Einrichtung oben.
+if [ -f "$PROJECT_DIR/install_app.sh" ]; then
+    echo
+    if ! bash "$PROJECT_DIR/install_app.sh"; then
+        echo
+        yellow "Hinweis: Die Desktop-App konnte nicht angelegt werden (Ausgabe siehe oben)."
+        yellow "Die Einrichtung des Bots ist trotzdem abgeschlossen (Start mit: bash start.sh)."
+        yellow "Desktop-App später erneut versuchen mit:   bash install_app.sh"
+    fi
+fi
+exit 0

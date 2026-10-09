@@ -1,6 +1,8 @@
 # Kern (macOS / Linux / Windows) - asyncio ist Teil der Standardbibliothek
 rich>=13.7
 python-dotenv>=1.0
+# Desktop-App (lokaler Web-Server + WebSocket für die Oberfläche)
+aiohttp>=3.9
 
 # Offizielle MT5-API - nur unter Windows bzw. im Windows-Python unter Wine installierbar.
 # Wird auf macOS automatisch übersprungen (Fallback: Socket-Brücke, siehe README).

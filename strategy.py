@@ -203,6 +203,132 @@ class ScalpingEngine:
         self._bg: set[asyncio.Task] = set()
         self._last_trail_sent: dict[int, float] = {}
         self._recorded: set[int] = set()
+        # --- Hooks für die Desktop-App (bot_runtime.py) ---
+        self.paused = False          # True: keine neuen Einstiege, Positions-Management läuft weiter
+        self.listeners: list = []    # Callables(event: dict) - Ereignisse open/close/halt/timestop
+
+    # --- Ereignisse (Desktop-App) --------------------------------------------
+    def _emit(self, kind: str, **data: Any) -> None:
+        """Ereignis an alle Listener melden - Listener-Fehler stören die Engine nie."""
+        if not self.listeners:
+            return
+        event = {"kind": kind, **data}
+        for listener in list(self.listeners):
+            try:
+                listener(event)
+            except Exception as exc:  # pragma: no cover - defensiv
+                log.debug("Ereignis-Listener fehlgeschlagen: %r", exc)
+
+    def position_meta(self, ticket: int) -> dict:
+        """Modell und Eröffnungszeit einer vom Bot verwalteten Position (leer, falls unbekannt)."""
+        meta = self._open_meta.get(ticket)
+        if not meta:
+            return {}
+        return {"model": meta.get("model", ""), "opened": meta.get("opened"), "side": meta.get("side", "")}
+
+    async def manual_trade(self, side: str) -> tuple[bool, str]:
+        """Manueller Trade aus der App: gleicher Plan wie im Modus (SL/TP), Kapitalschutz
+        über _execute. Ignoriert Cooldown, Pause und Sitzung - NICHT aber Stopp,
+        Max. Positionen, laufende Order und das harte Spread-Limit."""
+        side = str(side or "").upper()
+        if side not in ("BUY", "SELL"):
+            return False, "Ungültige Richtung - erlaubt sind BUY oder SELL"
+        spec = self.bridge.spec
+        if spec is None or not self._tasks or self._stop.is_set():
+            return False, "Bot läuft nicht"
+        if self.state.halted_reason:
+            return False, f"Bot ist gestoppt: {self.state.halted_reason}"
+        if self._order_in_flight:
+            return False, "Es wird gerade bereits eine Order ausgeführt"
+        if len(self.state.positions) >= self.cfg.max_open_positions:
+            return False, f"Maximal {self.cfg.max_open_positions} offene Position(en) erlaubt"
+        self._order_in_flight = True
+        try:
+            tick = await self.bridge.tick()
+        except BridgeError as exc:
+            self._order_in_flight = False
+            return False, f"Kein aktueller Kurs: {exc}"
+        if tick is None or not tick.bid > 0 or not tick.ask > 0:
+            tick = self.state.last_tick
+        if tick is None:
+            self._order_in_flight = False
+            return False, "Kein Kurs verfügbar"
+        t_recv = time.perf_counter_ns()
+        spread = tick.ask - tick.bid
+        spread_pts = spread / spec.point
+        if spread_pts > self.cfg.max_spread_points:
+            self._order_in_flight = False
+            return False, f"Spread zu hoch ({spread_pts:.0f} Pkt > Limit {self.cfg.max_spread_points:.0f})"
+        sl, tp = self.sl_dist, self.tp_dist
+        if self.adaptive:
+            prof = self.state.profile
+            atr = self.features.bars.atr if self.features is not None and self.features.bars.atr else 0.0
+            if atr > 0:
+                sl = max(prof.sl_atr * atr, 1.5 * spread + 5 * spec.point)
+                tp = max(prof.tp_atr * atr, 0.8 * sl)
+        tlog.info("[%s]✋ Manueller %s-Trade[/%s] Bid %.2f / Ask %.2f | SL %.2f TP %.2f",
+                  side.lower(), side, side.lower(), tick.bid, tick.ask, sl, tp)
+        outcome = await self._execute(Plan(side, "Manuell", 1.0, sl, tp), tick, t_recv)
+        if outcome is None:
+            return False, self.state.halted_reason or "Order konnte nicht ausgeführt werden (siehe Log)"
+        if not outcome.ok:
+            return False, f"Order abgelehnt: {outcome.retcode} {outcome.comment}"
+        return True, (f"{side} {outcome.volume:.2f} Lot @ {outcome.price:.{spec.digits}f} eröffnet "
+                      f"(#{outcome.ticket})")
+
+    async def close_all(self, reason: str = "Alle schließen") -> int:
+        """Schließt alle Bot-Positionen (Magic-Number). Rückgabe: Anzahl erfolgreich geschlossen."""
+        return int((await self.close_all_checked(reason))["closed"])
+
+    async def close_all_checked(self, reason: str = "Alle schließen", attempts: int = 3,
+                                settle_sec: float = 3.0) -> dict:
+        """Wie close_all, aber mit Wiederholung und Kontrolle beim Broker.
+
+        Rückgabe {"closed": n, "remaining": [Tickets], "error": "..."}. "remaining"
+        und "error" sind NUR dann leer, wenn eine erneute Abfrage wirklich keine
+        offene Bot-Position mehr zeigt (auch parallel laufende Schließungen durch
+        Kapitalschutz/Zeit-Stopp werden bis `settle_sec` abgewartet)."""
+        closed = 0
+        error = ""
+        deadline = time.monotonic() + settle_sec
+        attempts = max(1, int(attempts))
+        for attempt in range(attempts):
+            try:
+                positions = await self.bridge.positions(magic_only=True)
+                error = ""
+            except BridgeError as exc:
+                positions, error = None, str(exc)
+                tlog.error("%s: Positionen nicht abrufbar: %s", reason, exc)
+            if positions is not None:
+                if not positions:
+                    return {"closed": closed, "remaining": [], "error": ""}
+                for p in positions:
+                    if p.ticket in self._closing:
+                        continue  # wird gerade von einem anderen Task geschlossen
+                    self._closing.add(p.ticket)
+                    tlog.warning("%s: schließe #%d%s", reason, p.ticket,
+                                 f" (Versuch {attempt + 1})" if attempt else "")
+                    if await self._close_for(p.ticket, p, reason):
+                        closed += 1
+            if attempt < attempts - 1:
+                await asyncio.sleep(0.3)
+        # Abschlusskontrolle: ist beim Broker wirklich keine Bot-Position mehr offen?
+        while True:
+            try:
+                positions = await self.bridge.positions(magic_only=True)
+                error = ""
+            except BridgeError as exc:
+                positions, error = None, str(exc)
+            if positions is not None and not positions:
+                return {"closed": closed, "remaining": [], "error": ""}
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.25)
+        remaining = [int(p.ticket) for p in positions] if positions else []
+        if remaining:
+            tlog.error("%s: %d Position(en) weiterhin offen: %s", reason, len(remaining),
+                       ", ".join(f"#{t}" for t in remaining))
+        return {"closed": closed, "remaining": remaining, "error": error}
 
     # --- Lebenszyklus --------------------------------------------------------
     async def start(self) -> None:
@@ -247,7 +373,15 @@ class ScalpingEngine:
             log.warning("Übernehme offene Position #%d (%s %.2f @ %.2f, SL %.2f, TP %.2f)",
                         p.ticket, "BUY" if p.type == C.POSITION_TYPE_BUY else "SELL",
                         p.volume, p.price_open, p.sl, p.tp)
-            await self.bridge.ensure_protected(p.ticket, "", p.sl, p.tp)
+            # Fehlt SL oder TP (z. B. in MT5 entfernt), Ersatz wie bei einem neuen Trade setzen
+            sl_d, tp_d = self.sl_dist, self.tp_dist
+            if self.adaptive and self.features is not None and self.features.bars.atr:
+                prof, atr = self.state.profile, self.features.bars.atr
+                sl_d = max(prof.sl_atr * atr, 5 * spec.point)
+                tp_d = max(prof.tp_atr * atr, 0.8 * sl_d)
+            if not await self.bridge.ensure_protected(p.ticket, "", p.sl, p.tp, sl_dist=sl_d, tp_dist=tp_d):
+                tlog.critical("Übernommene Position #%d hatte keinen gültigen Schutz und wurde geschlossen",
+                              p.ticket)
 
         self.state.account = await self.bridge.account()
         await self._update_volume()
@@ -282,12 +416,17 @@ class ScalpingEngine:
         if self.cfg.close_on_exit:
             for p in await self.bridge.positions(magic_only=True):
                 log.warning("CLOSE_ON_EXIT: schließe #%d", p.ticket)
-                await self.bridge.close_position(p)
+                self._closing.add(p.ticket)
+                await self._close_for(p.ticket, p, "Bot-Stopp")
         else:
             open_pos = await self.bridge.positions(magic_only=True)
             if open_pos:
                 log.info("%d Position(en) bleiben offen - durch SL/TP serverseitig geschützt", len(open_pos))
         await self._sync_positions()
+        # Gerade geschlossene Positionen (CLOSE_ON_EXIT / SL/TP seit der letzten Abfrage)
+        # noch fertig auswerten, damit Statistik, Journal und Tagesverlust-Limit sie kennen.
+        if self._bg:
+            await asyncio.wait(set(self._bg), timeout=5)
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -442,6 +581,8 @@ class ScalpingEngine:
         assert spec is not None
         if self.state.halted_reason:
             return "gestoppt"
+        if self.paused:
+            return "Pausiert"
         if self._order_in_flight:
             return "Order läuft"
         if len(self.state.positions) >= self.cfg.max_open_positions:
@@ -453,13 +594,15 @@ class ScalpingEngine:
             return "Spread über hartem Limit"
         return None
 
-    async def _execute(self, plan: Plan, tick: Any, t_recv_ns: int) -> None:
+    async def _execute(self, plan: Plan, tick: Any, t_recv_ns: int) -> Any:
+        """Rückgabe: OrderOutcome (ok oder abgelehnt) bzw. None, wenn nichts gesendet wurde."""
         side = plan.side
+        outcome = None
         try:
             volume = self._capital_capped_volume(plan.sl_dist + (tick.ask - tick.bid))
             if volume <= 0:
                 self._halt_capital("Restkapital reicht nicht mehr für die kleinste Lot-Größe")
-                return
+                return None
             outcome = await self.bridge.open_bracket(side, tick.bid, tick.ask, plan.sl_dist, plan.tp_dist,
                                                      volume=volume)
             t_done = time.perf_counter_ns()
@@ -471,7 +614,7 @@ class ScalpingEngine:
                     tlog.error("→ 'Algo-Handel' in MT5 ist AUS - Button in der Toolbar anklicken (grün)")
                 self.state.skip(f"Reject {outcome.retcode}")
                 self._cooldown_until = time.monotonic() + max(2.0, self.cfg.cooldown_sec / 2)
-                return
+                return outcome
 
             self.state.order_latency.add(outcome.send_ms)
             self.state.tick_to_order.add(total_ms)
@@ -489,13 +632,17 @@ class ScalpingEngine:
             else:
                 self.detector.reset()
             self.state.status = "Position offen"
+            self._emit("open", ticket=outcome.ticket, side=side, model=plan.model, volume=outcome.volume,
+                       price=outcome.price, sl=outcome.sl, tp=outcome.tp, score=plan.score, latency_ms=total_ms)
 
             if not await self.bridge.ensure_protected(outcome.ticket, side, outcome.sl, outcome.tp):
                 tlog.critical("Position #%d wurde aus Sicherheitsgründen geschlossen", outcome.ticket)
             await self._sync_positions()
+            return outcome
         except BridgeError as exc:
             tlog.error("Order-Ausführung fehlgeschlagen: %s", exc)
             self._cooldown_until = time.monotonic() + self.cfg.cooldown_sec
+            return outcome if outcome is not None and outcome.ok else None
         finally:
             self._order_in_flight = False
 
@@ -528,6 +675,7 @@ class ScalpingEngine:
         self.state.halted_reason = f"Kapitalgrenze: {why}"
         self.state.status = "GESTOPPT"
         log.critical("[lvl.critical] SCHLUSS - %s. Keine neuen Trades mehr. [/lvl.critical]", why)
+        self._emit("halt", reason=self.state.halted_reason)
 
     async def _check_equity(self) -> None:
         acc = self.state.account
@@ -595,6 +743,8 @@ class ScalpingEngine:
                 self._closing.add(ticket)
                 tlog.info("⏱ Zeit-Stopp #%d nach %.0f min (Gewinn %+.2f = %+.2fR) - Trade stagniert",
                           ticket, ts / 60, profit, profit / r)
+                self._emit("timestop", ticket=ticket, minutes=ts / 60, profit_dist=profit,
+                           side="BUY" if is_buy else "SELL")
                 self._spawn(self._close_for(ticket, p, "Zeit-Stopp"))
                 continue
 
@@ -624,16 +774,19 @@ class ScalpingEngine:
             self._last_trail_sent[ticket] = new_sl
             self._spawn(self._send_trail(ticket, p, new_sl, reason))
 
-    async def _close_for(self, ticket: int, p: Any, reason: str) -> None:
+    async def _close_for(self, ticket: int, p: Any, reason: str) -> bool:
         try:
             meta = self._open_meta.get(ticket)
             if meta is not None:
                 meta["exit_reason"] = reason
             if not await self.bridge.close_position(p):
                 self._closing.discard(ticket)
+                return False
+            return True
         except BridgeError as exc:
             tlog.error("Schließen #%d fehlgeschlagen: %s", ticket, exc)
             self._closing.discard(ticket)
+            return False
 
     async def _send_trail(self, ticket: int, p: Any, new_sl: float, reason: str = "Trailing") -> None:
         try:
@@ -716,16 +869,23 @@ class ScalpingEngine:
                   fmt_money(trade.profit, currency), fmt_money(self.state.realized_today, currency))
         self._last_trail_sent.pop(p.ticket, None)
         self._cooldown_until = max(self._cooldown_until, time.monotonic() + self.cfg.cooldown_sec)
+        self._emit("close", ticket=p.ticket, side=side, model=trade.model, volume=trade.volume,
+                   entry=trade.entry, exit=trade.exit, profit=trade.profit, reason=reason,
+                   opened=trade.opened, closed=trade.closed, currency=currency,
+                   today=self.state.realized_today)
         self._check_daily_limit()
+        self._check_daily_target()
 
     def _roll_day(self) -> None:
         today = date.today()
         if today != self.state.today:
             self.state.today = today
             self.state.realized_today = 0.0
-            if self.state.halted_reason.startswith("Tagesverlust"):
+            if self.state.halted_reason.startswith(("Tagesverlust", "Tagesziel")):
                 self.state.halted_reason = ""
-                log.info("Neuer Handelstag - Tagesverlust-Limit zurückgesetzt")
+                if self.state.status == "GESTOPPT":
+                    self.state.status = "aktiv - analysiere Markt" if self.adaptive else "aktiv - warte auf Ausbruch"
+                log.info("Neuer Handelstag - Tageslimit/Tagesziel zurückgesetzt")
 
     def _check_daily_limit(self) -> None:
         limit = self.cfg.daily_loss_limit
@@ -734,6 +894,18 @@ class ScalpingEngine:
             self.state.status = "GESTOPPT"
             log.warning("[lvl.warning]%s - keine neuen Einstiege bis morgen[/lvl.warning]",
                         self.state.halted_reason)
+            self._emit("halt", reason=self.state.halted_reason)
+
+    def _check_daily_target(self) -> None:
+        target = float(getattr(self.cfg, "daily_profit_target", 0.0) or 0.0)
+        if target > 0 and self.state.realized_today >= target and not self.state.halted_reason:
+            currency = getattr(self.state.account, "currency", "")
+            self.state.halted_reason = (f"Tagesziel erreicht: {self.state.realized_today:+.2f} {currency} "
+                                        f"(Ziel {target:.2f})").replace("  ", " ")
+            self.state.status = "GESTOPPT"
+            log.warning("[lvl.warning]%s - keine neuen Einstiege bis morgen[/lvl.warning]",
+                        self.state.halted_reason)
+            self._emit("halt", reason=self.state.halted_reason)
 
     async def _update_volume(self) -> None:
         """Lot-Größe vorab (außerhalb des Hot Path) berechnen. Bei LOT_SIZE=max

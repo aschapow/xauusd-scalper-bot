@@ -105,6 +105,7 @@ class Config:
     max_open_positions: int
     max_spread_points: float
     daily_loss_limit: float
+    daily_profit_target: float  # Tagesziel (Kontowährung): erreicht -> keine neuen Einstiege bis morgen. 0 = aus
     equity_stop: float          # Eigenkapital-Untergrenze (Kontowährung): darunter ist Schluss
     close_on_exit: bool
 
@@ -175,6 +176,7 @@ def load_config() -> Config:
         max_open_positions=_int("MAX_OPEN_POSITIONS", 1),
         max_spread_points=_float("MAX_SPREAD_POINTS", 150),
         daily_loss_limit=_float("DAILY_LOSS_LIMIT", 75.0),
+        daily_profit_target=_float("DAILY_PROFIT_TARGET", 0.0),
         equity_stop=_float("EQUITY_STOP", 0.0),
         close_on_exit=_bool("CLOSE_ON_EXIT", False),
 
@@ -222,6 +224,10 @@ def _validate(cfg: Config) -> None:
         raise ConfigError(f"TRADE_SESSIONS: unbekannt {sorted(unknown)} - erlaubt: ASIA, LONDON, OVERLAP, NY")
     if cfg.equity_stop < 0:
         raise ConfigError("EQUITY_STOP muss >= 0 sein")
+    if cfg.daily_loss_limit < 0:
+        raise ConfigError("DAILY_LOSS_LIMIT muss >= 0 sein (0 = aus)")
+    if cfg.daily_profit_target < 0:
+        raise ConfigError("DAILY_PROFIT_TARGET muss >= 0 sein (0 = aus)")
     if cfg.max_open_positions < 1:
         raise ConfigError("MAX_OPEN_POSITIONS muss >= 1 sein")
     if cfg.breakout_window_sec <= 0:

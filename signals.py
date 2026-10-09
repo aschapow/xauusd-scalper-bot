@@ -103,7 +103,8 @@ class AdaptiveModel:
         s = Scores(regime="TREND" if f.er >= 0.45 else "RANGE" if f.er <= 0.30 else "NEUTRAL")
         self.last = s
         if not f.ready:
-            s.blocked = "Warm-up"
+            # Nach jedem Trade wird das Breakout-Fenster bewusst neu aufgebaut
+            s.blocked = "Neues Marktfenster nach Trade" if f.data_ready else "Warm-up"
             return None
         s.bo_long, s.bo_short = self._breakout(f, "BUY"), self._breakout(f, "SELL")
         s.mr_long, s.mr_short = self._reversion(f, "BUY"), self._reversion(f, "SELL")

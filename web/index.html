@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="de" data-theme="green">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>GOLD SCALPER – Trading-Terminal</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<!-- Retro-Schrift (optional, ohne Internet greift die Menlo-Ersatzschrift) – nicht blockierend geladen -->
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=VT323&amp;display=swap" media="print" onload="this.media='all'">
+<link rel="stylesheet" href="/static/style.css">
+<!-- Sitzungs-Token: wird vom Server beim Ausliefern eingesetzt (app.js liest es aus) -->
+<script type="text/plain" id="gs-token">window.__TOKEN__ = "__TOKEN__";</script>
+</head>
+<body class="crt booting">
+<div id="app">
+
+  <!-- ═══════════════════════ KOPFZEILE ═══════════════════════ -->
+  <header id="hdr">
+    <div class="brand" title="Gold Scalper – XAU/USD Trading-Terminal">
+      <span class="brand-logo">◆</span><span class="brand-name">GOLD SCALPER</span><span class="brand-sep">▸</span><span id="h-symbol">XAU/USD</span>
+    </div>
+    <div class="hstatus" title="Bot-Status">
+      <span class="led" id="h-led"></span><span id="h-status">VERBINDE …</span>
+    </div>
+    <div class="clocks">
+      <div class="clock" id="clk-tokyo" data-tz="Asia/Tokyo" data-short="TYO" title="Tokio – Asien-Sitzung"><span class="lamp"></span><span class="city">TOKYO</span><span class="time">--:--:--</span></div>
+      <div class="clock" id="clk-london" data-tz="Europe/London" data-short="LON" title="London-Sitzung"><span class="lamp"></span><span class="city">LONDON</span><span class="time">--:--:--</span></div>
+      <div class="clock" id="clk-ny" data-tz="America/New_York" data-short="NYC" title="New-York-Sitzung"><span class="lamp"></span><span class="city">NEW YORK</span><span class="time">--:--:--</span></div>
+    </div>
+    <div class="hsession" title="Aktive Handelssitzung"><span class="hl">SITZUNG</span><span id="h-session">—</span></div>
+    <div class="hconn" id="h-conn" title="Verbindung Oberfläche ↔ Bot">○ OFFLINE</div>
+    <div class="badge" id="h-lid" hidden title="Deckel-Modus"><span class="lid-ico">☾</span><span class="lid-txt"> DECKEL AN</span></div>
+    <div class="badge" id="h-mode" title="Kontoart">—</div>
+    <div class="menu-wrap">
+      <button type="button" class="menu-btn" id="menu-btn" aria-haspopup="true" aria-expanded="false">≡ MENÜ</button>
+      <div class="menu" id="menu" hidden>
+        <button type="button" data-act="setup"><span>EINSTELLUNGEN</span><kbd>F2</kbd></button>
+        <button type="button" data-act="help"><span>HILFE</span><kbd>F1</kbd></button>
+        <button type="button" data-act="csv"><span>TRADES ALS CSV</span><kbd>F3</kbd></button>
+        <button type="button" data-act="sound"><span id="menu-sound">TÖNE AUS</span><kbd>F4</kbd></button>
+        <div class="menu-sep"></div>
+        <button type="button" data-act="quit" class="danger"><span>APP BEENDEN</span><kbd>F12</kbd></button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ═══════════════════════ HAUPTBEREICH ═══════════════════════ -->
+  <main id="grid">
+
+    <!-- linke Spalte -->
+    <div class="col col-left">
+      <section class="panel" id="p-quote">
+        <h2 class="ptitle"><span>KURS</span><em id="q-title-r">—</em></h2>
+        <div class="quote">
+          <div class="q-side q-bid" id="q-bid-box">
+            <div class="q-lbl">BID <small>VERKAUF</small><span class="q-arrow" id="q-bid-arrow"></span></div>
+            <div class="q-px" id="q-bid"><span class="q-pre q-none">----,</span><span class="q-big q-none">--</span></div>
+          </div>
+          <div class="q-spread" title="Spread in Points">
+            <span class="q-sp-lbl">SPREAD</span>
+            <span class="q-sp-val" id="q-spread">--</span>
+            <span class="q-sp-lbl">PTS</span>
+          </div>
+          <div class="q-side q-ask" id="q-ask-box">
+            <div class="q-lbl">ASK <small>KAUF</small><span class="q-arrow" id="q-ask-arrow"></span></div>
+            <div class="q-px" id="q-ask"><span class="q-pre q-none">----,</span><span class="q-big q-none">--</span></div>
+          </div>
+        </div>
+        <div class="kv kv2 q-meta">
+          <div><span>MID</span><b id="q-mid">—</b></div>
+          <div><span>Δ 15 MIN</span><b id="q-chg">—</b></div>
+          <div><span>REGIME</span><b id="q-regime">—</b></div>
+          <div><span>SPREAD Ø</span><b id="q-spmean">—</b></div>
+          <div><span>SPANNE</span><b id="q-hl">—</b></div>
+          <div><span>TICK-ALTER</span><b id="q-age">—</b></div>
+          <div class="q-sess"><span>SITZUNG</span><b id="q-session">—</b></div>
+        </div>
+      </section>
+
+      <section class="panel" id="p-account">
+        <h2 class="ptitle"><span>KONTO</span><em id="a-title-r">—</em></h2>
+        <div class="acct-big">
+          <div class="ab-cell">
+            <span class="ab-lbl">EQUITY</span>
+            <span class="ab-val mid" id="a-equity">—</span>
+          </div>
+          <div class="ab-cell ab-today">
+            <span class="ab-lbl">HEUTE</span>
+            <span class="ab-val big" id="a-today">—</span>
+          </div>
+        </div>
+        <div class="kv kv1">
+          <div><span>BALANCE</span><b id="a-balance">—</b></div>
+          <div><span>FLOATING</span><b id="a-float">—</b></div>
+          <div><span>FREIE MARGIN</span><b id="a-margin">—</b></div>
+          <div><span>LOT</span><b id="a-lot">—</b></div>
+        </div>
+        <div class="goal" id="a-goal" hidden>
+          <span class="goal-lbl" id="a-goal-lbl">TAGESZIEL</span><span class="goal-bar" id="a-goal-bar"></span><span class="goal-val" id="a-goal-val"></span>
+        </div>
+      </section>
+
+      <section class="panel" id="p-control">
+        <h2 class="ptitle"><span>STEUERPULT</span><em id="c-title-r"></em></h2>
+        <div class="ctl-msg">
+          <div class="ctl-line" id="c-status"><span class="prompt">&gt;</span> <span id="c-status-text">Warte auf Verbindung …</span></div>
+          <div class="ctl-alert" id="c-alert" hidden></div>
+        </div>
+        <div class="ctl-grid">
+          <button type="button" class="key k-start" data-act="start" disabled><span class="fk">F5</span><span class="ico">▶</span><span class="lbl">START</span></button>
+          <button type="button" class="key k-stop" data-act="stop" disabled><span class="fk">F7</span><span class="ico">■</span><span class="lbl">STOP</span></button>
+          <button type="button" class="key k-pause" data-act="pause" disabled><span class="fk">F6</span><span class="ico" id="k-pause-ico">❚❚</span><span class="lbl" id="k-pause-lbl">PAUSE</span></button>
+          <button type="button" class="key k-panic" data-act="panic" disabled><span class="fk">F10</span><span class="ico">!</span><span class="lbl">PANIK</span></button>
+          <button type="button" class="key k-buy" data-act="buy" disabled><span class="fk">F8</span><span class="ico">▲</span><span class="lbl">KAUF</span></button>
+          <button type="button" class="key k-sell" data-act="sell" disabled><span class="fk">F9</span><span class="ico">▼</span><span class="lbl">VERKAUF</span></button>
+        </div>
+        <div class="ctl-foot">
+          <span>MODUS <b id="c-mode">—</b></span>
+          <span>VERB. <b id="c-backend">—</b></span>
+          <span>LOT <b id="c-lot">—</b></span>
+        </div>
+      </section>
+    </div>
+
+    <!-- mittlere Spalte -->
+    <div class="col col-mid">
+      <section class="panel" id="p-chart">
+        <h2 class="ptitle"><span id="ch-title">CHART · MID · 15 MIN</span><em id="ch-title-r">—</em></h2>
+        <div class="chart-wrap" id="chart-wrap"><canvas id="chart" aria-label="Kurschart der letzten 15 Minuten"></canvas></div>
+        <div class="eq-wrap" id="eq-wrap"><canvas id="eqchart" aria-label="Equity-Kurve"></canvas></div>
+      </section>
+
+      <section class="panel" id="p-pos">
+        <h2 class="ptitle"><span>OFFENE POSITIONEN</span><em id="pos-title-r">0</em></h2>
+        <div class="tbl-wrap">
+          <table class="tbl" id="pos-tbl">
+            <thead><tr>
+              <th class="c-opt">TICKET</th><th>SEITE</th><th class="r">LOT</th><th class="r">EINSTIEG</th><th class="r c-opt2">AKTUELL</th>
+              <th class="r">SL</th><th class="r">TP</th><th class="r">P&amp;L</th><th class="c-opt2">MODELL</th><th class="r c-opt">ALTER</th>
+            </tr></thead>
+            <tbody id="pos-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" id="p-log">
+        <h2 class="ptitle"><span>LOG-KONSOLE</span><em><button type="button" class="mini" id="log-live" hidden>▼ LIVE</button> <button type="button" class="mini" id="log-clear" title="Anzeige leeren">LEEREN</button></em></h2>
+        <div class="log" id="log" role="log" aria-live="off">
+          <div class="ll cursor-line" id="log-cursor"><span class="prompt">&gt;</span><span class="cursor">█</span></div>
+        </div>
+      </section>
+    </div>
+
+    <!-- rechte Spalte -->
+    <div class="col col-right">
+      <section class="panel" id="p-signal">
+        <h2 class="ptitle"><span>SIGNALE</span><em id="s-title-r">MIN —</em></h2>
+        <div class="gauges">
+          <div class="g-row"><span class="g-name">BREAKOUT <i class="up">▲</i></span><span class="g-bar" id="g-bo_long"></span><span class="g-val" id="g-bo_long-v">—</span></div>
+          <div class="g-row"><span class="g-name">BREAKOUT <i class="down">▼</i></span><span class="g-bar" id="g-bo_short"></span><span class="g-val" id="g-bo_short-v">—</span></div>
+          <div class="g-row"><span class="g-name">REVERSION <i class="up">▲</i></span><span class="g-bar" id="g-mr_long"></span><span class="g-val" id="g-mr_long-v">—</span></div>
+          <div class="g-row"><span class="g-name">REVERSION <i class="down">▼</i></span><span class="g-bar" id="g-mr_short"></span><span class="g-val" id="g-mr_short-v">—</span></div>
+        </div>
+        <div class="g-blocked" id="g-blocked">&nbsp;</div>
+        <div class="zgrid">
+          <div class="z-row"><span class="z-name">MOMENTUM</span><span class="z-bar" id="z-mom"></span><b id="z-mom-v">—</b></div>
+          <div class="z-row"><span class="z-name">BOLLINGER</span><span class="z-bar" id="z-bb"></span><b id="z-bb-v">—</b></div>
+          <div class="z-row"><span class="z-name">ORDERFLOW</span><span class="z-bar" id="z-flow"></span><b id="z-flow-v">—</b></div>
+          <div class="z-row"><span class="z-name">SPREAD-Z</span><span class="z-bar" id="z-spread"></span><b id="z-spread-v">—</b></div>
+        </div>
+        <div class="kv kv2 s-meta">
+          <div><span>ATR (M1)</span><b id="s-atr">—</b></div>
+          <div><span>EFFIZIENZ</span><b id="s-er">—</b></div>
+        </div>
+      </section>
+
+      <section class="panel" id="p-stats">
+        <h2 class="ptitle"><span>STATISTIK</span><em id="st-title-r">—</em></h2>
+        <div class="kv kv2 stats">
+          <div><span>TRADES</span><b id="st-trades">—</b></div>
+          <div><span>GEW./VERL.</span><b id="st-wl">—</b></div>
+          <div><span>WIN-RATE</span><b id="st-winrate">—</b></div>
+          <div><span>PROFIT-F.</span><b id="st-pf">—</b></div>
+          <div><span>NETTO</span><b id="st-net">—</b></div>
+          <div><span>SIGNALE</span><b id="st-signals">—</b></div>
+          <div><span>BESTER</span><b id="st-best">—</b></div>
+          <div><span>SCHLECHT.</span><b id="st-worst">—</b></div>
+          <div><span>TICKS</span><b id="st-ticks">—</b></div>
+          <div><span>TICKS/S</span><b id="st-rate">—</b></div>
+        </div>
+        <div class="lat" title="Tick empfangen → Order platziert">
+          <span class="lat-lbl">LATENZ</span>
+          <span><span class="c-opt3">LETZTE </span><b id="st-lat-last">—</b></span>
+          <span>Ø <b id="st-lat-avg">—</b></span>
+          <span>MIN <b id="st-lat-min">—</b></span>
+        </div>
+        <div class="skips" id="st-skips" title="Warum Signale nicht gehandelt wurden"></div>
+      </section>
+
+      <section class="panel" id="p-journal">
+        <h2 class="ptitle"><span>TRADE-JOURNAL</span><em id="j-title-r">0</em></h2>
+        <div class="tbl-wrap">
+          <table class="tbl" id="j-tbl">
+            <thead><tr>
+              <th>ZEIT</th><th>SEITE</th><th>MODELL</th><th>GRUND</th><th class="r c-opt">DAUER</th><th class="r">P&amp;L</th>
+            </tr></thead>
+            <tbody id="j-body"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- ═══════════════════════ LAUFBAND ═══════════════════════ -->
+  <div id="tape" title="Laufband – mit der Maus anhalten">
+    <div class="tape-lbl">◆ TICKER</div>
+    <div class="tape-win" id="tape-win"><div class="tape-track" id="tape-track"></div></div>
+  </div>
+
+  <!-- ═══════════════════════ F-TASTEN-LEISTE ═══════════════════════ -->
+  <nav id="fkeys" aria-label="Funktionstasten">
+    <button type="button" data-act="help"><b>1</b><span>HILFE</span></button>
+    <button type="button" data-act="setup"><b>2</b><span>SETUP</span></button>
+    <button type="button" data-act="csv"><b>3</b><span>CSV</span></button>
+    <button type="button" data-act="sound"><b>4</b><span id="fk-sound">TON</span></button>
+    <button type="button" data-act="start"><b>5</b><span>START</span></button>
+    <button type="button" data-act="pause"><b>6</b><span id="fk-pause">PAUSE</span></button>
+    <button type="button" data-act="stop"><b>7</b><span>STOP</span></button>
+    <button type="button" data-act="buy"><b>8</b><span>KAUF</span></button>
+    <button type="button" data-act="sell"><b>9</b><span>VERKAUF</span></button>
+    <button type="button" data-act="panic" class="fk-danger"><b>10</b><span>PANIK</span></button>
+    <button type="button" data-act="quit"><b>12</b><span>ENDE</span></button>
+    <div class="fk-hint" title="Auf dem Mac: F-Tasten mit fn drücken – oder ⌥ (Option) + Zahl">fn+F… / ⌥+Zahl</div>
+  </nav>
+</div>
+
+<!-- Meldungen, Dialoge, Overlays -->
+<div id="toasts" aria-live="polite"></div>
+<div id="modal-root"></div>
+
+<div id="overlay" hidden>
+  <div class="ov-box">
+    <div class="ov-title" id="ov-title">VERBINDUNG ZUM BOT VERLOREN – VERBINDE NEU …</div>
+    <div class="ov-spin" id="ov-spin">[ ░░░░░░░░░░░░ ]</div>
+    <div class="ov-info" id="ov-info">&nbsp;</div>
+    <div class="ov-hint" id="ov-hint">Läuft die App noch? Falls nicht: „Gold Scalper“ auf dem Schreibtisch doppelklicken.<br>Offene Positionen sind durch Stop-Loss und Take-Profit beim Broker geschützt.</div>
+  </div>
+</div>
+
+<div id="boot" aria-hidden="true"><pre id="boot-text"></pre></div>
+
+<div class="crt-fx" aria-hidden="true"><div class="fx-scan"></div><div class="fx-roll"></div><div class="fx-flicker"></div><div class="fx-vignette"></div></div>
+
+<!-- ═══════════════════════ HILFE-INHALT ═══════════════════════ -->
+<template id="tpl-help">
+  <div class="help">
+    <p class="help-lead">Willkommen im <b>GOLD SCALPER</b> Trading-Terminal. Hier steuerst du den Bot, der auf deinem MetaTrader-5-Konto
+      Gold (XAU/USD) in kurzen Zeitfenstern handelt – ganz ohne Terminal-Fenster.</p>
+
+    <h4>═══ TASTENKÜRZEL ═══</h4>
+    <table class="help-keys">
+      <thead><tr><th>TASTE</th><th>MAC-ALTERNATIVE</th><th>FUNKTION</th></tr></thead>
+      <tbody>
+        <tr><td><kbd>F1</kbd></td><td><kbd>⌥ 1</kbd></td><td>Diese Hilfe</td></tr>
+        <tr><td><kbd>F2</kbd></td><td><kbd>⌥ 2</kbd></td><td>Einstellungen (Setup)</td></tr>
+        <tr><td><kbd>F3</kbd></td><td><kbd>⌥ 3</kbd></td><td>Abgeschlossene Trades als CSV (Excel/Numbers) speichern</td></tr>
+        <tr><td><kbd>F4</kbd></td><td><kbd>⌥ 4</kbd></td><td>Töne an/aus</td></tr>
+        <tr><td><kbd>F5</kbd></td><td><kbd>⌥ 5</kbd></td><td>Bot starten</td></tr>
+        <tr><td><kbd>F6</kbd></td><td><kbd>⌥ 6</kbd></td><td>Pause / Weiter – keine neuen Trades, offene Positionen werden weiter betreut</td></tr>
+        <tr><td><kbd>F7</kbd></td><td><kbd>⌥ 7</kbd></td><td>Bot stoppen</td></tr>
+        <tr><td><kbd>F8</kbd></td><td><kbd>⌥ 8</kbd></td><td>Manuell KAUFEN (mit Bestätigung)</td></tr>
+        <tr><td><kbd>F9</kbd></td><td><kbd>⌥ 9</kbd></td><td>Manuell VERKAUFEN (mit Bestätigung)</td></tr>
+        <tr><td><kbd>F10</kbd></td><td><kbd>⌥ 0</kbd></td><td>PANIK: pausieren und alle Bot-Positionen sofort schließen</td></tr>
+        <tr><td><kbd>F12</kbd></td><td><kbd>⌥ Q</kbd></td><td>App beenden</td></tr>
+        <tr><td><kbd>ESC</kbd></td><td><kbd>ESC</kbd></td><td>Dialog schließen</td></tr>
+      </tbody>
+    </table>
+    <p class="help-note">Auf dem MacBook sind F1–F12 mit Helligkeit, Lautstärke usw. belegt. Halte dafür <kbd>fn</kbd> gedrückt –
+      oder nimm einfach <kbd>⌥</kbd> (Option/Alt) plus Zahl. Alle Funktionen lassen sich auch mit der Maus in der Leiste unten anklicken.</p>
+
+    <h4>═══ DIE ANZEIGEN ═══</h4>
+    <dl class="help-dl">
+      <dt>KURS</dt><dd>Aktueller Verkaufs- (BID) und Kaufpreis (ASK). Die großen Ziffern blinken grün bei steigendem, rot bei fallendem Kurs. Der Spread ist die Differenz – je kleiner, desto günstiger.</dd>
+      <dt>CHART</dt><dd>Mittelkurs der letzten 15 Minuten. ▲/▼ = Einstiege, ◆ = Ausstiege. Bei offener Position: Einstieg, Stop-Loss (SL, rot) und Take-Profit (TP, grün) als Linien. Darunter die Equity-Kurve deines Kontos.</dd>
+      <dt>KONTO</dt><dd>Balance = Kontostand ohne offene Trades, Equity = inklusive offener Trades, Floating = aktueller Gewinn/Verlust der offenen Position, Heute = heute realisierter Gewinn/Verlust.</dd>
+      <dt>SIGNALE</dt><dd>Die Balken zeigen, wie stark die zwei Modelle (Breakout = Ausbruch, Reversion = Rücklauf) gerade einen Kauf ▲ oder Verkauf ▼ empfehlen. Die Markierung ┃ ist die Mindest-Signalstärke: erst wenn ein Balken sie erreicht, darf der Bot handeln.</dd>
+      <dt>STATISTIK</dt><dd>Anzahl Trades, Trefferquote, Profit-Faktor (Gewinne ÷ Verluste, über 1 ist gut) und die Latenz vom Kurs-Tick bis zur platzierten Order.</dd>
+      <dt>JOURNAL</dt><dd>Alle abgeschlossenen Trades, der neueste oben. Grund: TP = Gewinnziel, SL = Stop-Loss, Trailing/Einstand = nachgezogener Stop, Zeit-Stopp = Trade lief nicht.</dd>
+      <dt>LOG</dt><dd>Was der Bot gerade tut – Warnungen gelb, Fehler rot.</dd>
+    </dl>
+
+    <h4>═══ DECKEL ZU / NACHTBETRIEB ═══</h4>
+    <p>Mit <b>„Mac wach halten“</b> geht der Mac nicht in den Ruhezustand, solange der Bot läuft (Bildschirm darf aus gehen).
+      Damit der Bot auch bei <b>zugeklapptem MacBook</b> weiterläuft, aktiviere im Setup <b>„Weiterlaufen bei zugeklapptem Deckel“</b>
+      – macOS fragt dann einmal nach deinem Admin-Passwort. Wichtig: Netzteil anschließen und das MacBook auf eine harte, freie Fläche legen (Wärme!).</p>
+
+    <h4>═══ SICHERHEIT ═══</h4>
+    <p>Jede Position wird sofort mit Stop-Loss und Take-Profit beim Broker abgesichert – auch wenn die App oder der Mac ausfällt.
+      Das Abzeichen oben rechts zeigt <span class="badge-demo">DEMO</span> oder <span class="badge-real">REAL</span>.
+      <b>PANIK</b> pausiert den Bot und schließt alle vom Bot eröffneten Positionen sofort zum Marktpreis.
+      Wird die Verbindung unterbrochen, verbindet sich die Oberfläche von selbst neu.</p>
+  </div>
+</template>
+
+<noscript><div class="noscript">Diese Oberfläche braucht JavaScript.</div></noscript>
+<script src="/static/app.js"></script>
+</body>
+</html>
