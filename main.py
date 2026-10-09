@@ -5,8 +5,8 @@ main.py - Haupteinstiegspunkt des XAUUSD-Scalpers.
     MT5_BACKEND=sim python main.py  # Trockentest mit Tick-Simulator
 
 Ablauf: Konfiguration laden -> MT5 verbinden (mit macOS-Fallback) -> Demo-Konto
-prüfen -> Symbol validieren -> Engine + Live-Dashboard starten -> bei Strg+C /
-SIGTERM sauber herunterfahren.
+prüfen -> Symbol validieren -> News-Abruf (NEWS_ENABLED) -> Engine + Live-Dashboard
+starten -> bei Strg+C / SIGTERM sauber herunterfahren.
 """
 
 from __future__ import annotations
@@ -16,6 +16,8 @@ import signal
 import sys
 import time
 from datetime import datetime
+from pathlib import Path
+from typing import Any
 
 from rich.console import Group
 from rich.live import Live
@@ -26,7 +28,10 @@ from rich.text import Text
 from config import ConfigError, load_config
 from logger import console, setup_logging
 from mt5_bridge import C, BridgeError, MT5Bridge
+from news import NewsMonitor
 from strategy import ScalpingEngine
+
+LOGS_DIR = Path(__file__).resolve().parent / "logs"
 
 BANNER = r"""[bold yellow]
  __  __   _   _   _ _   _ ___ ___    ___          _
@@ -51,6 +56,44 @@ class Dashboard:
     def _money(value: float, currency: str = "") -> Text:
         style = "bold green" if value > 0 else "bold red" if value < 0 else "white"
         return Text(f"{value:+,.2f} {currency}".strip(), style=style)
+
+    def _lot_hint(self) -> str:
+        mode = getattr(self.engine.cfg, "lot_mode", "max" if self.engine.cfg.lot_max else "fixed")
+        if mode == "risk":
+            return f" (Risiko {self.engine.cfg.risk_per_trade_pct:g} %)"
+        return " (max)" if mode == "max" else ""
+
+    def _guard_row(self) -> Any:
+        """Schutz-Zeile: Vorsichtsstufe, Trade-Limits, Verlustserie, Tagesverlust, News."""
+        try:
+            g = self.engine.guard_snapshot()
+        except Exception:
+            return None
+        cur = g.get("currency") or ""
+        row = Table.grid(expand=True, padding=(0, 2))
+        for _ in range(5):
+            row.add_column(justify="left")
+        block = g.get("block_reason") or ""
+        news = self.engine.state.news
+        level = str(getattr(news, "level", "") or "") if news is not None else ""
+        risk = g.get("risk_eur")
+        limit = g.get("daily_loss_limit") or 0
+        row.add_row(
+            Text.assemble(("Vorsicht ", "grey62"), (str(g.get("caution_label", "")), "bold white")),
+            Text.assemble(("Trades ", "grey62"),
+                          (f"{g.get('trades_hour', 0)}/{g.get('max_trades_hour', '-')} Std · "
+                           f"{g.get('trades_today', 0)}/{g.get('max_trades_day', '-')} Tag", "white")),
+            Text.assemble(("Risiko ", "grey62"), (f"{risk:.2f} {cur}".strip() if risk is not None else "-", "white")),
+            Text.assemble(("Tagesverlust ", "grey62"),
+                          (f"{g.get('daily_loss', 0):.2f}/{limit:.2f}" if limit else "aus", "white")),
+            Text.assemble(("News ", "grey62"),
+                          (level or "aus", "bold red" if level == "STOPP" else "yellow" if level == "VORSICHT"
+                           else "green" if level else "grey50")),
+        )
+        if block or (level and level != "NORMAL"):
+            why = block or str(getattr(news, "reason", "") or "")
+            row.add_row(Text.assemble(("Hinweis ", "grey62"), (why, "yellow")), "", "", "", "")
+        return row
 
     def __rich__(self) -> Panel:
         st = self.engine.state
@@ -119,7 +162,8 @@ class Dashboard:
                               (f"▲{sc.bo_long:.2f} ▼{sc.bo_short:.2f}" if sc else "-", "magenta")),
                 Text.assemble(("Reversion ", "grey62"),
                               (f"▲{sc.mr_long:.2f} ▼{sc.mr_short:.2f}" if sc else "-", "magenta")),
-                Text.assemble(("Min-Score ", "grey62"), (f"{prof.min_score:.2f}", "white")),
+                Text.assemble(("Min-Score ", "grey62"), (f"{self.engine.governor.base_min_score(prof):.2f}",
+                                                         "white")),
                 Text.assemble(("Bollinger-Z ", "grey62"), (f"{f.bb_z:+.1f}" if f else "-", "white")),
                 Text.assemble(("Flow ", "grey62"), (f"{f.imb:+.2f}" if f else "-", "white")),
             )
@@ -135,8 +179,7 @@ class Dashboard:
                            if tto.count else "-", "magenta")),
             Text.assemble(("order_send Ø ", "grey62"), (f"{osl.avg:.1f}ms" if osl.count else "-", "magenta")),
             Text.assemble(("Tick-Poll Ø ", "grey62"), (f"{pol.avg:.2f}ms" if pol.count else "-", "magenta")),
-            Text.assemble(("Lot ", "grey62"), (f"{st.volume:.2f}" + (" (max)" if self.engine.cfg.lot_max else ""),
-                                               "bold white")),
+            Text.assemble(("Lot ", "grey62"), (f"{st.volume:.2f}" + self._lot_hint(), "bold white")),
             Text.assemble(("Backend ", "grey62"), (self.bridge.backend, "cyan")),
         )
 
@@ -184,7 +227,8 @@ class Dashboard:
 
         acc_title = f"{getattr(acc, 'login', '?')} @ {getattr(acc, 'server', '?')}" if acc else "Konto"
         mode = {0: "DEMO", 1: "CONTEST", 2: "REAL"}.get(getattr(acc, "trade_mode", -1), "?")
-        rows = [head, mkt] + ([ana] if ana is not None else []) + [lat]
+        guard = self._guard_row()
+        rows = [head, mkt] + ([ana] if ana is not None else []) + [lat] + ([guard] if guard is not None else [])
         return Panel(Group(*rows, Text(""), pos_tbl, Text(""), tr_tbl, Text(""), footer),
                      title=f"[bold yellow]XAUUSD Scalper[/bold yellow] · {acc_title} · [bold]{mode}[/bold]",
                      border_style="yellow")
@@ -207,6 +251,7 @@ async def run() -> int:
 
     bridge = MT5Bridge(cfg)
     engine: ScalpingEngine | None = None
+    news: NewsMonitor | None = None
     loop = asyncio.get_running_loop()
     stop_requested = asyncio.Event()
 
@@ -228,6 +273,13 @@ async def run() -> int:
         await bridge.connect()
         await bridge.prepare_symbol()
         engine = ScalpingEngine(cfg, bridge)
+        if cfg.news_enabled:
+            # Kalender/Schlagzeilen/Trump-Posts im Hintergrund; Ausfälle legen den Bot nie lahm
+            news = NewsMonitor(cfg, LOGS_DIR)
+            await news.start()
+            engine.news_provider = news.assess
+        else:
+            log.info("News-Filter ist ausgeschaltet (NEWS_ENABLED=false)")
         if stop_requested.is_set():
             return 0
         await engine.start()
@@ -253,6 +305,11 @@ async def run() -> int:
             except Exception as exc:
                 log.error("Fehler beim Herunterfahren der Engine: %r", exc)
             _print_summary(engine)
+        if news is not None:
+            try:
+                await asyncio.wait_for(news.stop(), timeout=10)
+            except Exception as exc:
+                log.debug("News-Stopp: %r", exc)
         await bridge.close()
         log.info("Beendet.")
     return exit_code

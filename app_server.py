@@ -7,7 +7,7 @@ from __future__ import annotations
 #     python app_server.py --port 8765 --host 127.0.0.1
 #
 # * Bindet ausschließlich an 127.0.0.1 (Standard-Port 8765).
-# * Liefert die Retro-Oberfläche aus web/, eine REST-API und einen WebSocket
+# * Liefert die Oberfläche aus web/, eine REST-API und einen WebSocket
 #   mit Live-Daten (Snapshot 4x/s, Chart 1x/s, Log-Zeilen, Ereignisse).
 # * Schutz: zufälliges Token pro Serverstart (POST-Header X-Token bzw.
 #   /ws?token=...), Host-Header-Prüfung gegen DNS-Rebinding, Origin-Prüfung.
@@ -60,9 +60,10 @@ for _ext, _type in ((".js", "text/javascript"), (".mjs", "text/javascript"), (".
 FALLBACK_HTML = """<!doctype html>
 <html lang="de"><head><meta charset="utf-8"><title>Gold Scalper</title>
 <script>window.__TOKEN__ = "__TOKEN__";</script>
-<style>body{background:#000;color:#33ff66;font-family:Menlo,Monaco,monospace;padding:40px}</style></head>
-<body><h1>GOLD SCALPER</h1><p>Die Oberfläche (web/index.html) fehlt.</p>
-<p>Der Server läuft: <a style="color:#33ff66" href="/api/state">/api/state</a></p></body></html>
+<style>body{background:#000;color:#f5f5f5;font-family:-apple-system,Helvetica,sans-serif;padding:40px}
+a{color:#16c784}</style></head>
+<body><h1>Gold Scalper</h1><p>Die Oberfläche (web/index.html) fehlt.</p>
+<p>Der Server läuft: <a href="/api/state">/api/state</a></p></body></html>
 """
 
 
@@ -217,6 +218,7 @@ class AppServer:
         r.add_post("/api/bot/panic", self.api_panic)
         r.add_post("/api/trade", self.api_trade)
         r.add_post("/api/settings", self.api_settings_post)
+        r.add_post("/api/notice/ack", self.api_notice_ack)
         r.add_post("/api/server/quit", self.api_quit)
         r.add_get("/ws", self.ws_handler)
         return app
@@ -378,6 +380,10 @@ class AppServer:
         body = await self._body(request)
         return self._reply(await self.runtime.apply_settings(body))
 
+    async def api_notice_ack(self, request: web.Request) -> web.Response:
+        await self._body(request)
+        return self._reply(await self.runtime.ack_notice())
+
     async def api_quit(self, request: web.Request) -> web.Response:
         await self._body(request)
         log.info("Beenden über die Oberfläche angefordert")
@@ -393,7 +399,7 @@ class AppServer:
         client = WsClient(ws, request)
         hello = {"snapshot": self.runtime.snapshot(), "history": self.runtime.history(),
                  "logs": self.runtime.logs(200), "schema": self.runtime.schema(),
-                 "settings": self.runtime.public_settings()}
+                 "settings": self.runtime.public_settings(), "groups": settings_mod.GROUPS}
         client.push(dumps({"type": "hello", "data": hello}))
         self.clients.add(client)
         client.task = asyncio.ensure_future(client.sender())
@@ -525,7 +531,7 @@ async def run_server(args: argparse.Namespace) -> int:
         logging.getLogger(noisy).setLevel(logging.WARNING)
     await runtime.startup(level)
     if cfg_error:
-        log.error("Einstellungen ungültig: %s – bitte im SETUP (F2) korrigieren", cfg_error)
+        log.error("Einstellungen ungültig: %s – bitte unter Einstellungen (F2) korrigieren", cfg_error)
 
     server = AppServer(runtime, args.host, args.port)
     app = server.build_app()

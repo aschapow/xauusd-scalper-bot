@@ -1,18 +1,38 @@
 # XAUUSD Scalper (MT5 Demo, macOS)
 
-Latenzoptimierter Micro-Breakout-Scalper für Gold (XAUUSD) auf einem **MetaTrader 5 Demo-Konto**.
-Asynchron (`asyncio`), jede Order als **Bracket-Order** (SL + TP im selben Request), optionaler
-Trailing Stop, farbiges Logging mit Millisekunden-Zeitstempeln und Live-Dashboard.
+Scalper für Gold (XAUUSD) auf einem **MetaTrader 5 Demo-Konto**. Asynchron (`asyncio`), jede
+Order als **Bracket-Order** (SL + TP im selben Request), Positionsgröße nach Risiko, Vorsichtsstufen
+mit Trade-Limits und Verlust-Bremse, News-Filter (Wirtschaftskalender, Schlagzeilen, Trump-Posts),
+Desktop-App und Text-Dashboard.
 
 > ⚠️ Nur für Demo-/Paper-Trading. Der Bot verweigert den Start auf Echtgeld-Konten
-> (`REQUIRE_DEMO_ACCOUNT=true`). Keine Gewinn-Garantie. Scalping-Ergebnisse hängen stark von
-> Spread, Slippage und Broker-Ausführung ab.
+> (`REQUIRE_DEMO_ACCOUNT=true`). **Keine Gewinn-Garantie** – auch die vorsichtigen Einstellungen
+> begrenzen nur Verluste, sie machen aus einer Strategie ohne Vorteil keine profitable. Im
+> Rücktest auf 5 Tagen echter Gold-Minutenkerzen (`backtest.py`) hatten die Signale **keinen
+> Vorteil**; die neue Positionsgröße hat den Verlust pro Stop-Loss aber von mehreren hundert auf
+> ca. 10–15 € begrenzt. Scalping-Ergebnisse hängen stark von Spread, Slippage und Broker-Ausführung ab.
+
+## Neu in Version 2 – „vorsichtiger handeln“
+
+* **Sicherheits-Update beim ersten Start:** Stand die Positionsgröße auf „max“ (90 % der freien
+  Margin ≈ 1,8 Lot – ein Stop-Loss kostete so 400–500 €), stellt die App einmalig auf
+  **1 % Risiko pro Trade** um, setzt ein **Tagesverlust-Limit von 3 %** und die Vorsichtsstufe
+  **„vorsichtig“**. Ein Hinweis-Banner erklärt das einmal („Verstanden“). Rückgängig machen kannst du
+  es unter **Einstellungen → Risiko & Geld** (die `.env` mit deinen Zugangsdaten wird nicht verändert).
+* **Weniger, aber bessere Trades:** Trendfilter (M15), Bestätigungszeit, Mindest-Chance/Risiko,
+  max. Trades pro Stunde/Tag, Pause nach Verlust und nach Verlustserien, Schluss für den Tag nach
+  3 Verlusten in Folge. Neue Signale werden zuerst ohne Geld „im Schatten“ mitverfolgt – ein Modell
+  handelt erst echt, wenn es dort positiv abschneidet („lernt noch 3/8“).
+* **News:** Vor wichtigen US-Terminen (Inflation, Arbeitsmarkt, Fed …) und nach Eilmeldungen oder
+  Trump-Posts mit Markt-Bezug pausiert der Bot, bei unklarer Lage handelt er mit halbem Risiko.
+* **Neues Design:** modernes Schwarz/Weiß-Dashboard (oder hell), keine Dauer-Animationen.
+* **Weniger Hitze:** Kurse werden alle 50 ms statt alle 2 ms abgefragt.
 
 ## Desktop-App (ohne Terminal)
 
-Statt `bash start.sh` im Terminal gibt es eine richtige Mac-App: **Gold Scalper** – ein
-Retro-Trading-Terminal im Stil der Börsenmonitore der 80er/90er (leuchtende Phosphor-Schrift,
-Scanlines, Laufband, F-Tasten-Leiste). Ein Doppelklick genügt, das Terminal wird nicht mehr gebraucht.
+Statt `bash start.sh` im Terminal gibt es eine richtige Mac-App: **Gold Scalper** – ein modernes
+Trading-Dashboard in Schwarz/Weiß mit grünen/roten Akzenten (Kurs, Konto, Chart, Positionen,
+Schutz, News). Ein Doppelklick genügt, das Terminal wird nicht mehr gebraucht.
 
 ### Einmalig installieren
 
@@ -43,14 +63,14 @@ finden). Tipp: Die App von dort ins Dock ziehen.
 
 1. MetaTrader 5 öffnen, im Demo-Konto einloggen und **Algo Trading** einschalten.
 2. **Doppelklick auf „Gold Scalper“.** Der Bot-Server startet unsichtbar im Hintergrund und das
-   Trading-Terminal öffnet sich – als eigenes App-Fenster, wenn Google Chrome, Brave oder Edge
+   Dashboard öffnet sich – als eigenes App-Fenster, wenn Google Chrome, Brave oder Edge
    installiert ist, sonst im Standard-Browser (Safari).
-3. **F5 START** – die MT5-Brücke wird automatisch mitgestartet.
+3. **Start** (F5) – die MT5-Brücke wird automatisch mitgestartet.
 
 * Meldet die App „macOS erlaubt Gold Scalper keinen Zugriff …“, liegt der Bot noch in einem
   gesperrten Ordner → einmal `bash install_app.sh` im Terminal ausführen (zieht nach `~/GoldScalper` um).
 * **Fenster schließen ≠ Bot stoppen:** Der Bot arbeitet im Hintergrund weiter. Ein erneuter
-  Doppelklick öffnet das Fenster wieder. Ganz beenden: **F12 „App beenden“** (oder ⌥ Q) in der App.
+  Doppelklick öffnet das Fenster wieder. Ganz beenden: **Menü → „App beenden“** (F12 oder ⌥ Q).
 * Klappt der Start nicht, zeigt die App eine Meldung mit den letzten Zeilen aus `logs/app.log`
   (Knopf „Log anzeigen“).
 * Die Oberfläche läuft lokal unter `http://127.0.0.1:8765` und ist nur auf diesem Mac erreichbar.
@@ -60,14 +80,19 @@ finden). Tipp: Die App von dort ins Dock ziehen.
 
 | Bereich | Was du damit machst |
 |---|---|
-| Steuerpult | **F5** Start · **F6** Pause/Weiter · **F7** Stop · **F8** Kaufen · **F9** Verkaufen · **F10** PANIK (pausieren + alle Bot-Positionen schließen) – manuelle Trades und Panik mit Sicherheitsabfrage |
-| Live-Anzeigen | Bid/Ask mit Spread, 15-Minuten-Chart mit Ein-/Ausstiegen und SL/TP-Linien, Equity-Kurve, Konto (Balance, Equity, Floating, heute), Signalstärke beider Modelle, offene Positionen, Trade-Journal, Statistik (Trefferquote, Profit-Faktor, Latenz), Log-Konsole, Weltuhren + aktive Börsensitzung, Laufband |
-| Einstellungen (**F2**) | Verbindung (MT5 oder Simulator), Strategie (Adaptiv / klassischer Breakout), Handelszeiten, Mindest-Signalstärke, Pause nach einem Trade, Positionsgröße (max. Margin oder feste Lots), Kapital-Untergrenze, Tagesverlust-Limit, **Tagesziel** (Feierabend bei Gewinn X), Spread-Grenzen, Einstand / Trailing-Stop / Zeit-Stopp |
-| App & Mac | Bot beim Öffnen starten, automatischer Neustart nach Absturz/Verbindungsverlust, Mac wach halten, **Deckel-Modus**, macOS-Mitteilungen bei Trades, Retro-Pieptöne, Autostart beim Anmelden, Farbschema (Phosphor Grün / Bernstein / Eisblau), Röhrenmonitor-Effekte |
+| Steuerung | Start · Pause/Weiter · Stop · Kaufen · Verkaufen · **Panik** (pausieren + alle Bot-Positionen schließen) – manuelle Trades und Panik mit Sicherheitsabfrage; vor einem manuellen Trade zeigt die Abfrage das Risiko in € und warnt bei News-Stopp oder Trades gegen den Trend |
+| Kurs, Konto, Chart | Bid/Ask mit Spread, 15-Minuten-Chart mit Ein-/Ausstiegen und SL/TP-Linien (umschaltbar auf den Kontoverlauf), Equity groß, heutiger Gewinn/Verlust, Balance, offene Positionen, Trade-Journal mit Trefferquote und Profit-Faktor |
+| Schutz | Vorsichtsstufe, Risiko pro Trade in % und €, Trades pro Stunde/Tag gegen das Limit, Tagesverlust gegen das Limit, Verlustserie, „Pause bis …“, Trend M5/M15, letzte Entscheidung des Bots („Signal abgelehnt: gegen M15-Trend“) |
+| News | Ampel Normal / Vorsicht / Stopp mit Grund, Gold-Tendenz, nächste wichtige Termine mit Countdown, Schlagzeilen-Stream (FinancialJuice, Trump) mit Link, Status der Quellen |
+| Signal-Qualität | je Modell „lernt noch 3/8“ bzw. Trefferquote und Ø R im Schattenhandel, live ja/nein, aktuelle Signalstärke |
+| Einstellungen (**F2**) | Verbindung, Strategie, **Risiko & Geld** (Risiko pro Trade / feste Lots / max. Margin, Kapital-Untergrenze, Tagesverlust-Limit in % und €, Tagesziel, Spread-Grenzen), **Vorsicht & Qualität** (Vorsichtsstufe, Einzelwerte oder „Auto (Stufe)“, Trendfilter, Qualitätskontrolle), **News** (Quellen, Sperrzeiten), Positions-Management, App & Mac |
+| App & Mac | Bot beim Öffnen starten, automatischer Neustart nach Absturz/Verbindungsverlust, Mac wach halten, **Deckel-Modus**, macOS-Mitteilungen (Trades, Schutz-Pausen, News-Stopps), Töne, Autostart beim Anmelden, Farbschema Schwarz/Weiß |
 | Export (**F3**) | alle abgeschlossenen Trades als CSV für Excel/Numbers |
 | Hilfe (**F1**) | alle Tasten und Anzeigen kurz erklärt |
 
-Auf dem MacBook die F-Tasten mit gedrückter `fn`-Taste benutzen – oder einfach ⌥ + Zahl.
+Tastenkürzel (in Tooltips und der Hilfe): F1 Hilfe · F2 Einstellungen · F3 CSV · F5 Start · F6 Pause ·
+F7 Stop · F8 Kaufen · F9 Verkaufen · F10 Panik · F12 Beenden. Auf dem MacBook die F-Tasten mit
+gedrückter `fn`-Taste benutzen – oder einfach ⌥ + Zahl.
 Einstellungen werden in `settings.json` im Projektordner gespeichert. Die Zugangsdaten bleiben in
 `.env` und werden in der Oberfläche nie angezeigt.
 
@@ -80,8 +105,8 @@ Normalerweise schläft ein MacBook beim Zuklappen ein – und der Bot mit ihm. D
   (`caffeinate`). Der Bildschirm darf ausgehen, das gilt aber **nur bei offenem Deckel**.
 * **Weiterlaufen bei zugeklapptem Deckel** (Deckel-Modus) – schaltet den Ruhezustand systemweit ab
   (`pmset -a disablesleep 1`). macOS fragt dafür einmal nach deinem **Administrator-Passwort**.
-  Solange der Deckel-Modus aktiv ist, steht oben rechts in der Kopfzeile **„☾ DECKEL AN“**
-  (sonst „☀ WACH“, solange der Mac wach gehalten wird).
+  Solange der Deckel-Modus aktiv ist, steht oben in der Kopfzeile **„Deckel-Modus“** mit Mond-Symbol
+  (sonst ein kleines Sonnen-Symbol, solange der Mac wach gehalten wird).
 
 > **Warnung – Hitze und Strom:** Zugeklappt kann ein MacBook seine Wärme schlechter abgeben.
 > Den Deckel-Modus nur **mit angeschlossenem Netzteil** und auf einer **harten, freien Unterlage**
@@ -118,7 +143,7 @@ bash install_app.sh --entfernen
 Das beendet die laufende App und löscht `~/Applications/Gold Scalper.app`, das Schreibtisch-Symbol
 und den Autostart-Eintrag `~/Library/LaunchAgents/com.goldscalper.app.plist`. Der Projektordner mit
 Bot, Einstellungen und Logs bleibt erhalten. Von Hand geht es auch: in der App zuerst
-**F2 → „Beim Anmelden starten“** und den **Deckel-Modus** ausschalten, mit **F12** beenden, dann
+**Einstellungen → „Beim Anmelden starten“** und den **Deckel-Modus** ausschalten, über **Menü → App beenden** schließen, dann
 die App aus `~/Applications` und das Symbol vom Schreibtisch in den Papierkorb ziehen.
 
 ### Ohne App aus dem Terminal
@@ -128,23 +153,87 @@ die App aus `~/Applications` und das Symbol vom Schreibtisch in den Papierkorb z
 bash start.sh                    # klassisches Text-Dashboard (funktioniert weiterhin)
 ```
 
+## Vorsicht & Qualität (TradeGovernor)
+
+Zwischen Signal und Order prüft `guard.py`, ob ein Trade wirklich passt. Die **Vorsichtsstufe**
+(`CAUTION_LEVEL`) liefert die Standardwerte; jedes Feld lässt sich einzeln ändern oder auf
+„Auto (Stufe)“ lassen:
+
+| | normal | vorsichtig (Standard) | sehr vorsichtig |
+|---|---|---|---|
+| Aufschlag Mindest-Signalstärke | 0 | +0,10 | +0,15 |
+| Trades pro Stunde / Tag | 4 / 15 | 2 / 8 | 1 / 4 |
+| Bestätigungszeit | 2 s | 3 s | 5 s |
+| Mindest-Chance/Risiko (Ziel ÷ SL) | 1,2 | 1,5 | 2,0 |
+| Pause nach Verlust | 5 min | 15 min | 30 min |
+| Pause nach Verlustserie | 3 Verluste → 30 min | 2 → 60 min | 2 → 120 min |
+| Schluss für heute | nach 3 Verlusten in Folge | nach 3 | nach 2 |
+| Trendfilter | M15 | M15 | M5 + M15 |
+| Schatten-Ergebnisse vor Live-Handel | aus | 8 | 12 |
+
+* **Schattenhandel:** Jedes Signal, das die Filter besteht, wird virtuell mit seinem SL/TP
+  verfolgt (`logs/shadow.jsonl`, im Simulator `logs/shadow_sim.jsonl`). Ein Modell handelt erst
+  echt, wenn genug Ergebnisse vorliegen, der Schnitt der letzten 20 positiv ist und die
+  Trefferquote zum Chance/Risiko passt. Vorher zeigt die App „lernt noch (3/8)“ – je nach Markt
+  kann das Stunden oder Tage dauern, und es kann auch dabei bleiben, wenn die Signale nichts taugen.
+* **Ehrlich:** Bei „sehr vorsichtig“ erreichen Ausbrüche das Chance/Risiko von 2,0 praktisch nie –
+  oft ist tagelang kein Trade dabei. Mehr Vorsicht heißt weniger Trades, nicht garantierter Gewinn.
+* Trades heute, Verlustserie und Pausen stehen in `logs/guard_state.json` und überstehen Neustarts.
+* Manuelle Trades zählen nicht für die Limits; bei News-Stopp läuft ein manueller Trade nur nach
+  Rückfrage und mit halbem Risiko.
+
+## News
+
+`news.py` fragt drei **inoffizielle** Quellen ab (Ausfälle legen den Bot nie lahm; die letzten
+Daten bleiben in `logs/news_cache.json`):
+
+| Quelle | Abruf | Wirkung |
+|---|---|---|
+| Wirtschaftskalender (ForexFactory-Export, `nfs.faireconomy.media`) | alle 15 min | wichtiger US-Termin: **Stopp** 15 min vorher bis 30 min danach, Bot-Positionen 2 min vorher schließen; mittlerer Termin: Vorsicht ±10 min |
+| FinancialJuice-Schlagzeilen (RSS) | jede Minute | wichtige Schlagzeile < 10 min: Vorsicht; Eilmeldung/Krieg/Angriff oder mehrere wichtige kurz hintereinander: Stopp 15 min |
+| Trump-Posts (`trumpstruth.org`, Archiv-Spiegel von Truth Social) | alle 2 min | Post < 20 min: Vorsicht; mit Markt-Stichwort (Zölle, Fed, China, Gold, Dollar, Krieg, Iran, Russland, Öl, Sanktionen): Stopp 20 min |
+
+* **Vorsicht** = halbes Risiko, strengere Signale, keine Trades gegen eine deutliche Gold-Tendenz.
+  **Stopp** = keine neuen Einstiege.
+* Die Einstufung der Schlagzeilen (wichtig? gut oder schlecht für Gold?) ist eine **grobe
+  Stichwort-Heuristik**: Verneinungen („no rate cut“) und Zusammenhänge versteht sie nicht. Sie soll
+  den Bot nur vorsichtiger machen, sie sagt keine Kurse voraus. Der Trump-Spiegel kann Minuten bis
+  Stunden hinterherhinken; FinancialJuice meldet Truth-Social-Posts oft schneller.
+* Abrufe senden den User-Agent `GoldScalper/2.0 (+demo bot)`, mindestens 60 s Abstand je Quelle,
+  bei Fehlern wird bis 10 min gewartet. Ausschalten: Einstellungen → News oder `NEWS_ENABLED=false`.
+* Am Wochenende gibt es oft noch keinen Kalender der Folgewoche – dann ist die Terminliste leer.
+
+## Rücktest (alt vs. neu)
+
+```bash
+.venv/bin/python backtest.py --fetch --compare      # lädt Gold-Minutenkerzen (Yahoo GC=F) der letzten Tage
+.venv/bin/python backtest.py --data gc_1m.json --compare --trades
+```
+
+Vergleicht die alten Einstellungen (max. Margin) mit den neuen Vorsichtsstufen auf echten Kursen –
+mit denselben Modellen und demselben Governor wie live. Grenzen: Futures- statt Broker-Kurs,
+künstliche Ticks, fester Spread, News sind nicht rücktestbar, sehr kleine Stichprobe.
+
 ## Dateien
 
 | Datei | Zweck |
 |---|---|
 | `config.py` | Lädt und validiert Parameter aus `.env` |
-| `.env.example` | Vorlage für Zugangsdaten, Lot-Größe, SL/TP, Strategie |
+| `.env.example` | Vorlage für Zugangsdaten, Positionsgröße, Vorsicht, News, SL/TP, Strategie |
+| `guard.py` | TradeGovernor: Vorsichtsstufen, Limits, Verlust-Bremse, Trendfilter, Schattenhandel, Risiko-Lot |
+| `news.py` | News-Monitor: Kalender, FinancialJuice, Trump-Posts, Bewertung NORMAL/VORSICHT/STOPP |
+| `backtest.py` | Rücktest alt vs. neu auf echten Gold-Minutenkerzen |
 | `mt5_bridge.py` | MT5-Schnittstelle: native API, mt5linux, eigene Socket-Brücke, Simulator |
 | `strategy.py` | Tick-Loop, Breakout-Detektor (O(1)), Bracket-Ausführung, Trailing, Statistik |
 | `logger.py` | rich-Logger mit ms-Timestamps + Datei-Log |
 | `main.py` | Einstieg, Live-Dashboard, sauberer Shutdown (Strg+C / SIGTERM) |
 | `app_server.py` | Desktop-App: lokaler Server (nur 127.0.0.1) für die Oberfläche |
 | `bot_runtime.py` | Desktop-App: startet/überwacht Brücke + Bot, liefert Live-Daten |
-| `settings.py` | Desktop-App: Einstellungen (`settings.json`) |
+| `settings.py` | Desktop-App: Einstellungen (`settings.json`) inkl. einmaliger Umstellung alter Dateien |
 | `macos.py` | Mac-Helfer: Mitteilungen, Wachhalten, Deckel-Modus, Autostart, App-Fenster |
-| `web/` | Retro-Oberfläche (HTML/CSS/JS, ohne externe Bibliotheken) |
+| `web/` | Oberfläche (HTML/CSS/JS, ohne externe Bibliotheken) |
 | `install_app.sh` | Baut „Gold Scalper.app“ + Schreibtisch-Symbol (`--entfernen` zum Deinstallieren) |
-| `make_icon.py` | Zeichnet das Pixel-Art-App-Symbol (reines Python) |
+| `make_icon.py` | Zeichnet das App-Symbol (reines Python) |
 
 ## Schnellstart auf dem Mac (automatisch)
 
@@ -222,13 +311,16 @@ Dann in einem zweiten Terminal (natives macOS-Python): `python main.py`
 
 * **Indikatoren** (`indicators.py`, O(1) pro Tick): ATR(14) auf M1, Bollinger-Z(20), Kaufman
   Efficiency Ratio (Trend vs. Seitwärts), Momentum-Z-Score, Tick-Richtungs-Ungleichgewicht,
-  EMA 15 s / 90 s, Spread-Mittel und -Z-Score. Beim Start werden 150 M1-Kerzen aus MT5 geladen.
+  EMA 15 s / 90 s, Spread-Mittel und -Z-Score. Beim Start werden 1.500 M1-Kerzen aus MT5 geladen
+  (daraus auch die M5-/M15-Trends für den Trendfilter).
 * **Modelle** (`signals.py`): Breakout/Momentum und Mean-Reversion liefern Scores 0..1, das
   Sitzungsprofil (`regime.py`) gewichtet sie; gehandelt wird nur das stärkste Signal über der
   Mindest-Signalstärke.
 * **Spread**: entscheidend ist Spread ÷ Kursziel (hoher Nacht-Spread ist ok, wenn die Volatilität
   passt); kurzfristige Spread-Spitzen werden übersprungen; `MAX_SPREAD_POINTS` ist nur die harte Obergrenze.
 * **Risiko**: SL/TP aus ATR, Einstand ab x·R, ATR-Trailing, Zeit-Stopp für stagnierende Trades.
+  Lot-Größe standardmäßig nach Risiko (`LOT_SIZE=risk`, `RISK_PER_TRADE_PCT=1`): ein Stop-Loss
+  kostet höchstens 1 % des Eigenkapitals; passt nicht einmal das kleinste Lot, wird nicht gehandelt.
 * **Kapitalschutz** (`EQUITY_STOP`, Standard 0): Lot wird so begrenzt, dass ein SL das Konto nie
   unter die Grenze bringt; wird sie erreicht, schließt der Bot alles und handelt nicht mehr.
 
@@ -249,4 +341,5 @@ Dann in einem zweiten Terminal (natives macOS-Python): `python main.py`
 
 Jede Ausführung loggt `Tick empfangen → Order platziert in X ms` sowie die reine
 `order_send`-Roundtrip-Zeit. Alle MT5-Aufrufe laufen über einen dedizierten Worker-Thread, die
-asyncio-Loop blockiert nie. `TICK_POLL_INTERVAL_MS` steuert die Polling-Frequenz (Standard 2 ms).
+asyncio-Loop blockiert nie. `TICK_POLL_INTERVAL_MS` steuert die Polling-Frequenz (Standard 50 ms –
+für Minuten-Trades genug; sehr kleine Werte lassen den Mac heiß werden).

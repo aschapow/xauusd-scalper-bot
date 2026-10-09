@@ -11,6 +11,10 @@ from __future__ import annotations
 # * Steuerung: start/stop/pause/panic/manueller Trade/Einstellungen.
 # * Daten für die Oberfläche: Snapshot (JSON), Kurs-/Equity-Historie,
 #   Log-Ringpuffer, Ereignisse (open/close/halt/...), Trade-Journal (CSV).
+# * v2: NewsMonitor (news.py) läuft für die ganze Server-Lebensdauer - auch bei
+#   gestopptem Bot (News-Panel); die Engine fragt ihn als news_provider ab.
+#   Snapshot-Blöcke "guard" (TradeGovernor), "news" und "notice" (einmaliger
+#   Hinweis, z. B. Sicherheits-Update nach der Migration der settings.json).
 #
 # Alle Zugriffe auf die Engine sind defensiv: snapshot()/history() werfen nie
 # und liefern reines JSON (NaN/Inf -> null). Zugangsdaten tauchen nirgends auf.
@@ -38,6 +42,7 @@ import macos
 import settings as settings_mod
 from config import ConfigError
 from mt5_bridge import C, BridgeError, MT5Bridge
+from news import NewsMonitor
 from regime import current_profile, session_key
 from strategy import ScalpingEngine
 
@@ -67,6 +72,8 @@ EQUITY_SEND_MAX = 720       # an die Oberfläche (ausgedünnt)
 LOG_LINES = 500
 CLOSED_IN_SNAPSHOT = 50
 JOURNAL_MAX = 5000
+NEWS_STOP_EVENT_GAP_SEC = 30 * 60     # gleicher News-Stopp-Grund höchstens alle 30 min melden
+NOTIFY_GAP_SEC = 10 * 60              # Schutz-/News-Mitteilungen (macOS) je Art höchstens alle 10 min
 
 Listener = Callable[[str, Dict[str, Any]], None]
 
@@ -272,7 +279,15 @@ class BotRuntime:
         self.project_dir = Path(project_dir).resolve()
         self.settings_path = Path(settings_path) if settings_path else self.project_dir / "settings.json"
         self.data_dir = Path(data_dir) if data_dir else self.project_dir / "logs"
-        self.settings: Dict[str, Dict[str, Any]] = settings_mod.load_settings(self.settings_path)
+        # Lädt settings.json und migriert alte Dateien einmalig (Hinweise werden in startup() geloggt)
+        self.settings, self._migration_notes = settings_mod.load_settings_ex(self.settings_path)
+        self._settings_cfg: Any = None        # Config aus den aktuellen Einstellungen (für News, auch ohne Bot)
+        self._refresh_settings_cfg()
+        # Ein NewsMonitor für die ganze Server-Lebensdauer (liest die Einstellungen live)
+        self.news = NewsMonitor(self._news_cfg, self.data_dir)
+        self._news_level_seen: Optional[str] = None
+        self._news_stop_announced = False
+        self._rate: Dict[str, float] = {}
         self.keep_awake = macos.KeepAwake()
         self.listeners: List[Listener] = []
 
@@ -334,8 +349,16 @@ class BotRuntime:
         self._settings_lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self.install_log_handler(log_level)
+        for note in self._migration_notes:
+            log.info("Einstellungen umgestellt: %s", note)
+        if self.settings.get("notice"):
+            log.warning("%s", self.settings["notice"])
         if macos.is_macos():
             await self._refresh_mac_status()
+        try:
+            await self.news.start()
+        except Exception as exc:  # pragma: no cover - News dürfen den Server nie verhindern
+            log.warning("News-Abruf konnte nicht gestartet werden: %r", exc)
         self._monitor_task = asyncio.ensure_future(self._monitor())
 
     async def shutdown(self) -> None:
@@ -350,6 +373,10 @@ class BotRuntime:
             self._monitor_task.cancel()
             await asyncio.gather(self._monitor_task, return_exceptions=True)
             self._monitor_task = None
+        try:
+            await asyncio.wait_for(self.news.stop(), 10)
+        except Exception as exc:  # pragma: no cover - defensiv
+            log.debug("News-Stopp: %r", exc)
 
     def install_log_handler(self, level: str = "INFO") -> None:
         root = logging.getLogger()
@@ -414,12 +441,100 @@ class BotRuntime:
         event.update(kind=kind, text=text, ts=_now_iso())
         event = sanitize(event)
         self._publish("event", event)
-        if kind in ("open", "close", "halt") and self.settings["app"].get("notifications", True):
+        if kind in ("open", "close", "halt"):
             titles = {"open": "Trade eröffnet", "close": "Trade geschlossen", "halt": "Bot gestoppt"}
+            self._notify(titles[kind], text)
+
+    def _notify(self, title: str, text: str, key: str = "", gap: float = 0.0) -> None:
+        """macOS-Mitteilung (falls eingeschaltet); mit key/gap gedrosselt (höchstens 1x je gap Sekunden)."""
+        if not self.settings["app"].get("notifications", True):
+            return
+        if key and not self._rate_ok("notify:" + key, gap):
+            return
+        try:
+            macos.notify(f"Gold Scalper – {title}", text)
+        except Exception:
+            pass
+
+    def _rate_ok(self, key: str, gap: float) -> bool:
+        """True höchstens einmal je gap Sekunden pro key (Drosselung von Ereignissen/Mitteilungen)."""
+        mono = time.monotonic()
+        last = self._rate.get(key)
+        if last is not None and mono - last < gap:
+            return False
+        self._rate[key] = mono
+        if len(self._rate) > 200:
+            for k in sorted(self._rate, key=self._rate.get)[:100]:
+                self._rate.pop(k, None)
+        return True
+
+    # =========================================================================
+    #  Einstellungen -> Config (auch ohne laufenden Bot) / News
+    # =========================================================================
+    def _refresh_settings_cfg(self) -> None:
+        try:
+            self._settings_cfg = settings_mod.build_config(self.settings)
+        except Exception:
+            self._settings_cfg = None
+
+    def _news_cfg(self) -> Any:
+        """Für den NewsMonitor: aktuelle Einstellungen (live, auch bei gestopptem Bot)."""
+        cfg = self._settings_cfg
+        if cfg is not None:
+            return cfg
+        return {"env": dict(self.settings.get("env") or {})}
+
+    def _news_enabled(self) -> bool:
+        return bool(self.settings["env"].get("NEWS_ENABLED", True))
+
+    def _watch_news(self) -> None:
+        """1x pro Sekunde: Beginn eines News-STOPPs melden (Ereignis + Mitteilung, gedrosselt) -
+        nur solange der Bot laufen soll; bei gestopptem Bot zeigt nur das News-Panel die Lage."""
+        if not self._news_enabled():
+            self._news_level_seen, self._news_stop_announced = None, False
+            return
+        a = self.news.assess(time.time())
+        level = str(getattr(a, "level", "NORMAL") or "NORMAL")
+        prev, self._news_level_seen = self._news_level_seen, level
+        if level != "STOPP":
+            if prev == "STOPP" and self._news_stop_announced and self._want_running:
+                self._emit_event("news", "News-Stopp vorbei – der Bot darf wieder neue Trades eröffnen.",
+                                 level=level)
+            self._news_stop_announced = False
+            return
+        if self._news_stop_announced or not self._want_running:
+            return
+        self._news_stop_announced = True
+        reason = str(getattr(a, "reason", "") or "wichtige Nachrichten")
+        until = getattr(a, "until", None)
+        until_txt = ""
+        try:
+            if until:
+                until_txt = f" bis ca. {datetime.fromtimestamp(float(until)):%H:%M}"
+        except (TypeError, ValueError, OSError, OverflowError):
+            until_txt = ""
+        text = f"News-Stopp: {reason} – keine neuen Einstiege{until_txt}."
+        if not self._rate_ok("newsstop:" + re.sub(r"\d+", "#", reason), NEWS_STOP_EVENT_GAP_SEC):
+            return
+        log.info("%s", text)
+        self._emit_event("news", text, level=level, reason=reason)
+        self._notify("News-Stopp", text, key="newsstop", gap=NOTIFY_GAP_SEC)
+
+    async def ack_notice(self) -> Dict[str, Any]:
+        """Einmaligen Hinweis (notice) als gelesen markieren - dauerhaft (settings.json)."""
+        assert self._settings_lock is not None, "startup() zuerst aufrufen"
+        async with self._settings_lock:
+            if not self.settings.get("notice"):
+                return {"ok": True, "message": "Kein offener Hinweis."}
+            new = dict(self.settings)
+            new["notice"] = ""
             try:
-                macos.notify(f"Gold Scalper – {titles[kind]}", text)
-            except Exception:
-                pass
+                settings_mod.save_settings(self.settings_path, new)
+            except OSError as exc:
+                return {"ok": False, "error": f"Hinweis konnte nicht gespeichert werden: {exc}"}
+            self.settings = new
+        log.info("Hinweis bestätigt")
+        return {"ok": True, "message": "Hinweis bestätigt."}
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.ensure_future(coro)
@@ -454,7 +569,15 @@ class BotRuntime:
             elif kind == "timestop":
                 text = f"Zeit-Stopp #{data.get('ticket')} nach {(_num(data.get('minutes')) or 0):.0f} min – Trade stagniert"
             else:
-                text = str(event.get("text") or kind)
+                text = _de_text(str(event.get("text") or kind))
+                if kind == "info" and text.startswith("News-Schutz"):
+                    kind = "news"
+                    self._notify("News-Schutz", text, key="newsclose", gap=NOTIFY_GAP_SEC)
+                elif kind == "info" and text.startswith("Schutz"):
+                    kind = "guard"
+                    if "Pause nach" in text or "Schluss für heute" in text:
+                        self._notify("Schutz-Pause", text, key="guard:" + re.sub(r"\d+", "#", text),
+                                     gap=NOTIFY_GAP_SEC)
             self._emit_event(kind, text, **data)
         except Exception as exc:  # pragma: no cover - defensiv
             log.debug("Ereignis-Verarbeitung fehlgeschlagen: %r", exc)
@@ -637,7 +760,8 @@ class BotRuntime:
             # Deckel-Modus/Autostart: gespeicherte Werte zuerst an den echten Mac-Zustand
             # (pmset / LaunchAgent) angleichen. Ein alter gespeicherter Wert darf NIE durch das
             # Speichern einer anderen Einstellung (z. B. Töne, Farbe) erneut angewendet werden.
-            base = {"env": dict(self.settings.get("env") or {}), "app": dict(self.settings.get("app") or {})}
+            base = {"env": dict(self.settings.get("env") or {}), "app": dict(self.settings.get("app") or {}),
+                    "notice": self.settings.get("notice") or ""}
             for key, live in (("lid_mode", self._lid_active), ("autostart_login", self._autostart_active)):
                 if live is not None:
                     base["app"][key] = bool(live)
@@ -688,8 +812,12 @@ class BotRuntime:
             except OSError as exc:
                 return {"ok": False, "error": f"Einstellungen konnten nicht gespeichert werden: {exc}"}
             self.settings = new
+            self._refresh_settings_cfg()
             # alle offenen Fenster aktualisieren (z. B. Tagesziel/Verlust-Limit-Anzeige im KONTO-Feld)
             self._publish("settings", {"settings": self.public_settings()})
+            news_keys = ("NEWS_ENABLED", "NEWS_CALENDAR", "NEWS_HEADLINES", "NEWS_TRUMP")
+            if self._news_enabled() and any(old["env"].get(k) != new["env"].get(k) for k in news_keys):
+                self._spawn(self.news.refresh())   # neu eingeschaltete Quellen gleich abrufen (gedrosselt)
             self._update_keep_awake()
             if not self._want_running and self.status == "ERROR":
                 self.error = ""
@@ -830,7 +958,14 @@ class BotRuntime:
         self._reset_history_for(bridge.backend)
         self._set_status("STARTING", "Prüfe Symbol und Kurse …")
         await bridge.prepare_symbol()
-        engine = ScalpingEngine(cfg, bridge)
+        # Schattenhandel und Governor-Zustand (Verlustserie, Trades heute, Pausen) überstehen Neustarts;
+        # Simulator und echtes Konto getrennt.
+        sim = bridge.backend == "sim"
+        engine = ScalpingEngine(cfg, bridge,
+                                shadow_path=self.data_dir / ("shadow_sim.jsonl" if sim else "shadow.jsonl"),
+                                guard_state_path=self.data_dir / ("guard_state_sim.json" if sim
+                                                                  else "guard_state.json"))
+        engine.news_provider = self.news.assess if getattr(cfg, "news_enabled", True) else None
         engine.paused = self._paused
         self.engine = engine
         self._engine_started = False
@@ -1108,6 +1243,10 @@ class BotRuntime:
                 self._sample()
                 self._check_status_change()
                 self._watchdog()
+                try:
+                    self._watch_news()
+                except Exception as exc:  # pragma: no cover - News dürfen den Monitor nie stören
+                    log.debug("News-Überwachung: %r", exc)
                 if n % 30 == 0 and macos.is_macos():
                     await self._refresh_mac_status()
             except asyncio.CancelledError:
@@ -1189,8 +1328,23 @@ class BotRuntime:
                 return "HALTED", f"Gestoppt: {_de_text(st.halted_reason)}"
             if self._paused:
                 return "PAUSED", "Pausiert – keine neuen Einstiege, offene Positionen werden weiter verwaltet"
-            return "RUNNING", self._running_text(engine)
+            return "RUNNING", self._guarded_text(engine) or self._running_text(engine)
         return self.status, self.status_text
+
+    @staticmethod
+    def _guarded_text(engine: ScalpingEngine) -> str:
+        """Statuszeile, wenn News-Stopp oder eine Schutz-Pause gerade neue Einstiege verhindert."""
+        st = engine.state
+        if str(st.status or "") == "Position offen":
+            return ""
+        news = st.news
+        if news is not None and str(getattr(news, "level", "")).upper() == "STOPP":
+            return f"Bot läuft – News-Stopp: {getattr(news, 'reason', '') or 'wichtige Nachrichten'}"
+        try:
+            block = engine.governor.entry_block(time.time(), None)
+        except Exception:
+            block = ""
+        return f"Bot läuft – Schutz: {block}" if block else ""
 
     @staticmethod
     def _running_text(engine: ScalpingEngine) -> str:
@@ -1259,7 +1413,8 @@ class BotRuntime:
                     "paused": self._paused, "backend": None, "strategy": None, "symbol": "XAUUSD", "digits": 2,
                     "session": None, "account": None, "tick": None, "market": None, "scores": None,
                     "volume": None, "lot_mode": None, "positions": [], "closed": [], "stats": None,
-                    "app": None, "uptime_sec": 0, "server_time": _now_iso(), "error": self.error or str(exc)}
+                    "app": None, "guard": None, "news": None, "notice": str(self.settings.get("notice") or ""),
+                    "uptime_sec": 0, "server_time": _now_iso(), "error": self.error or str(exc)}
         try:
             return sanitize(snap)
         except Exception:  # pragma: no cover
@@ -1296,6 +1451,9 @@ class BotRuntime:
             "closed": self._safe(self._closed_info, default=[]) or [],
             "stats": self._safe(self._stats_info, engine),
             "app": self._safe(self._app_info),
+            "guard": self._safe(self._guard_info, engine),
+            "news": self._safe(self._news_info),
+            "notice": str(self.settings.get("notice") or ""),
             "uptime_sec": int(mono - self._started_mono) if self._started_mono is not None else 0,
             "server_time": datetime.now().astimezone().isoformat(timespec="seconds"),
             "error": self.error,
@@ -1303,6 +1461,19 @@ class BotRuntime:
             "server_uptime_sec": int(mono - self._server_started),
             "bridge_managed": self._bridge_proc is not None and self._bridge_proc.poll() is None,
         }
+
+    @staticmethod
+    def _guard_info(engine: Optional[ScalpingEngine]) -> Optional[Dict[str, Any]]:
+        """Schutz-Block (TradeGovernor) - nur mit laufender Engine, sonst null."""
+        if engine is None:
+            return None
+        return engine.guard_snapshot(time.time())
+
+    def _news_info(self) -> Optional[Dict[str, Any]]:
+        """News-Block - auch bei gestopptem Bot; null, wenn News ausgeschaltet sind."""
+        if not self._news_enabled():
+            return None
+        return self.news.snapshot(time.time())
 
     def _session_info(self, engine: Optional[ScalpingEngine]) -> Dict[str, Any]:
         if engine is not None and engine.adaptive and engine.state.profile is not None:
@@ -1454,8 +1625,7 @@ class BotRuntime:
             "notifications": bool(app.get("notifications")),
             "sounds": bool(app.get("sounds")),
             "autostart_login": bool(self._effective_app("autostart_login")),
-            "theme": app.get("theme", "green"),
-            "crt_effects": bool(app.get("crt_effects")),
+            "theme": app.get("theme") if app.get("theme") in ("dark", "light") else "dark",
             "auto_start_bot": bool(app.get("auto_start_bot")),
             "auto_restart": bool(app.get("auto_restart")),
             "is_macos": macos.is_macos(),

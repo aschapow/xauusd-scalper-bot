@@ -11,10 +11,10 @@
 #
 #  Danach genügt ein Doppelklick auf "Gold Scalper" (Schreibtisch, Launchpad,
 #  Spotlight oder Ordner "Programme" im Benutzerordner): Der Bot-Server startet
-#  unsichtbar im Hintergrund und das Retro-Trading-Fenster öffnet sich.
+#  unsichtbar im Hintergrund und das Fenster mit dem Trading-Dashboard öffnet sich.
 #
 #  Erzeugt:
-#    ~/Applications/Gold Scalper.app   (App mit Pixel-Art-Symbol)
+#    ~/Applications/Gold Scalper.app   (App mit eigenem Symbol)
 #    ~/Desktop/Gold Scalper            (Alias auf dem Schreibtisch)
 #
 #  Der Pfad zu DIESEM Projektordner wird fest in die App geschrieben.
@@ -27,7 +27,7 @@ PROJECT_DIR="$(pwd -P)"
 
 APP_NAME="Gold Scalper"
 APP_ID="com.goldscalper.app"
-APP_VERSION="1.0"
+APP_VERSION="2.0"
 APP_EXEC="GoldScalper"
 DEFAULT_PORT="8765"
 
@@ -878,9 +878,9 @@ else
     green "   (Programme im Benutzerordner, auch über Launchpad / Spotlight)"
 fi
 green ""
-green " Das Fenster mit dem Trading-Terminal öffnet sich - Terminal wird"
+green " Das Fenster mit dem Trading-Dashboard öffnet sich - Terminal wird"
 green " nicht mehr gebraucht. Tipp: App aus ~/Applications ins Dock ziehen."
-green " Fenster schließen = Bot läuft weiter. Ganz beenden: F12 in der App."
+green " Fenster schließen = Bot läuft weiter. Ganz beenden: Menü > App beenden (F12)."
 green "================================================================"
 if [ "$IS_MAC" -eq 1 ]; then
     echo
