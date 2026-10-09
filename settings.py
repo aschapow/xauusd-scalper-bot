@@ -4,8 +4,10 @@ from __future__ import annotations
 #
 # Struktur der Datei (Projektordner, nicht im Git):
 #
-#     {"env": {"MT5_BACKEND": "socket", "COOLDOWN_SEC": 20, ...},
-#      "app": {"keep_awake": true, "theme": "amber", ...}}
+#     {"schema_version": 2,
+#      "env": {"MT5_BACKEND": "socket", "CAUTION_LEVEL": "vorsichtig", ...},
+#      "app": {"keep_awake": true, "theme": "dark", ...},
+#      "notice": "…"}                      # optional: einmaliger Hinweis für die Oberfläche
 #
 # * "env"-Felder werden beim Start des Bots als Umgebungsvariablen über
 #   os.environ gelegt und mit config.load_config() validiert (gleiche Regeln
@@ -13,8 +15,18 @@ from __future__ import annotations
 #   Werte sind die Standardwerte, die die Oberfläche anzeigt. In settings.json
 #   landen nur Werte, die in der App davon abweichend gewählt wurden.
 # * "app"-Felder steuern das Verhalten der App (Wachhalten, Mitteilungen, ...).
+# * "notice": einmaliger Hinweis (z. B. Sicherheits-Update), bis der Nutzer ihn
+#   mit "Verstanden" bestätigt (POST /api/notice/ack).
 # * Zugangsdaten (MT5_LOGIN/MT5_PASSWORD/...) bleiben ausschließlich in der .env
-#   und werden nie an die Oberfläche geschickt.
+#   und werden nie an die Oberfläche geschickt oder hier gespeichert.
+#
+# Migration (schema_version fehlt/1 -> 2, einmalig beim Laden):
+# * Farbschema green/amber/blue -> dark, crt_effects entfällt.
+# * Sicherheits-Update: Steht die Positionsgröße effektiv auf "max" (aus .env oder
+#   settings.json), wird auf "Risiko pro Trade" mit 1 % umgestellt, Tagesverlust-
+#   Limit 3 %, Vorsichtsstufe "vorsichtig" - mit einmaligem Hinweis (notice).
+# * TICK_POLL_INTERVAL_MS < 20 -> 50 (Mac wird sonst heiß).
+# * Unbekannte Einträge alter Dateien werden verworfen und geloggt (kein Absturz).
 
 import copy
 import json
@@ -24,15 +36,17 @@ import os
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from config import BASE_DIR, Config, ConfigError, load_config
 
 log = logging.getLogger("settings")
 
 SETTINGS_FILE = BASE_DIR / "settings.json"
+SCHEMA_VERSION = 2
 
-GROUPS = ["Verbindung", "Strategie", "Risiko & Geld", "Positions-Management", "App & Mac"]
+GROUPS = ["Verbindung", "Strategie", "Risiko & Geld", "Vorsicht & Qualität", "News", "Positions-Management",
+          "App & Mac"]
 
 SESSIONS = [
     {"value": "ASIA", "label": "Nacht (Asien)"},
@@ -40,6 +54,14 @@ SESSIONS = [
     {"value": "OVERLAP", "label": "London + New York"},
     {"value": "NY", "label": "New York"},
 ]
+
+CAUTION_VALUES = ("normal", "vorsichtig", "sehr_vorsichtig")
+OLD_THEMES = ("green", "amber", "blue")
+AUTO_STUFE = "Auto (Stufe)"
+
+SAFETY_NOTICE = ("Sicherheits-Update: Der Bot setzt jetzt nur noch 1 % deines Kontos pro Trade aufs Spiel "
+                 "(vorher bis zu 90 % Margin), handelt seltener und beachtet Nachrichten. Ändern kannst du das "
+                 "unter Einstellungen → Risiko & Geld.")
 
 _TRUE = {"1", "true", "yes", "y", "on", "ja", "an"}
 _FALSE = {"0", "false", "no", "n", "off", "nein", "aus"}
@@ -76,6 +98,11 @@ def _env_opt_float(key: str) -> Optional[float]:
     return value if math.isfinite(value) else None
 
 
+def _env_opt_int(key: str) -> Optional[int]:
+    value = _env_opt_float(key)
+    return None if value is None else int(value)
+
+
 def _env_bool(key: str, default: bool) -> bool:
     raw = _env_raw(key).lower()
     if raw in _TRUE:
@@ -91,6 +118,12 @@ def _env_sessions() -> List[str]:
     return [s for s in allowed if s in picked]
 
 
+def _env_caution() -> str:
+    raw = _env_raw("CAUTION_LEVEL").lower().replace("-", "_").replace(" ", "_")
+    raw = {"sehrvorsichtig": "sehr_vorsichtig"}.get(raw, raw)
+    return raw if raw in CAUTION_VALUES else "vorsichtig"
+
+
 def _backend_options(current: str) -> List[Dict[str, str]]:
     options = [
         {"value": "socket", "label": "MetaTrader 5 (Brücke)"},
@@ -103,7 +136,23 @@ def _backend_options(current: str) -> List[Dict[str, str]]:
     return options
 
 
-_LOT_RAW = _env_raw("LOT_SIZE").lower()
+def _lot_defaults() -> Tuple[str, float]:
+    """LOT_SIZE aus der .env -> (lot_mode, feste Lot-Größe). Leer/risk = Risiko pro Trade."""
+    raw = _env_raw("LOT_SIZE").lower()
+    if raw in ("", "risk", "risiko"):
+        return "risk", 0.05
+    if raw == "max":
+        return "max", 0.05
+    try:
+        value = float(raw.replace(",", "."))
+    except ValueError:
+        return "risk", 0.05
+    if not math.isfinite(value) or value <= 0:
+        return "risk", 0.05
+    return "fix", round(value, 2)
+
+
+_LOT_MODE_DEFAULT, _LOT_FIXED_DEFAULT = _lot_defaults()
 _BACKEND_DEFAULT = _env_raw("MT5_BACKEND").lower() or "socket"
 if _BACKEND_DEFAULT not in {"socket", "sim", "auto", "native", "mt5linux"}:
     _BACKEND_DEFAULT = "socket"
@@ -120,6 +169,14 @@ def _field(key: str, group: str, label: str, help_text: str, ftype: str, default
     return field
 
 
+def _auto(key: str, group: str, label: str, help_text: str, lo: float, hi: float, step: float,
+          unit: str = "", as_int: bool = False) -> Dict[str, Any]:
+    """Zahl, die leer bleiben darf = Wert der Vorsichtsstufe ("Auto (Stufe)")."""
+    default = _env_opt_int(key) if as_int else _env_opt_float(key)
+    return _field(key, group, label, help_text, "number", default, min=lo, max=hi, step=step, unit=unit,
+                  nullable=True, null_label=AUTO_STUFE)
+
+
 # =============================================================================
 #  SCHEMA - Reihenfolge = Anzeige-Reihenfolge in der Oberfläche
 # =============================================================================
@@ -133,7 +190,8 @@ SCHEMA: List[Dict[str, Any]] = [
     # --- Strategie --------------------------------------------------------------
     _field("STRATEGY_MODE", "Strategie", "Strategie",
            "Adaptiv: zwei Modelle (Ausbruch + Rückkehr zum Mittelwert), SL/TP passen sich der Volatilität "
-           "und der Tageszeit an. Klassisch: einfacher Micro-Breakout mit festen Abständen.",
+           "und der Tageszeit an; Trendfilter und Qualitätskontrolle wirken voll. Klassisch: einfacher "
+           "Micro-Breakout mit festen Abständen – dort greifen nur Trade-Limits, Verlust-Bremse und News.",
            "select", _STRATEGY_DEFAULT,
            options=[{"value": "adaptive", "label": "Adaptiv (Tag/Nacht, 2 Modelle)"},
                     {"value": "breakout", "label": "Klassischer Breakout"}]),
@@ -142,34 +200,55 @@ SCHEMA: List[Dict[str, Any]] = [
            "multi", _env_sessions(), options=copy.deepcopy(SESSIONS), empty_label="Alle Sitzungen"),
     _field("MIN_SIGNAL_SCORE", "Strategie", "Mindest-Signalstärke",
            "Wie sicher sich das Modell sein muss (0,30 = mutig, 0,95 = sehr wählerisch). "
-           "'Auto' nimmt den passenden Wert der jeweiligen Tageszeit (ca. 0,50-0,58).",
+           "'Auto' nimmt den passenden Wert der jeweiligen Tageszeit (ca. 0,50–0,58). Die Vorsichtsstufe "
+           "schlägt zusätzlich noch etwas drauf.",
            "number", _env_opt_float("MIN_SIGNAL_SCORE"), min=0.30, max=0.95, step=0.01, unit="",
            nullable=True, null_label="Auto (Profil)"),
     _field("COOLDOWN_SEC", "Strategie", "Pause nach einem Trade",
-           "Wartezeit in Sekunden nach einem Trade, bevor ein neues Signal gehandelt wird.",
+           "Wartezeit in Sekunden nach jedem Trade, bevor ein neues Signal gehandelt wird. Nach einem "
+           "Verlust gilt zusätzlich die längere 'Pause nach Verlust' (Vorsicht & Qualität).",
            "number", _env_float("COOLDOWN_SEC", 10.0), min=0, max=600, step=1, unit="s"),
 
     # --- Risiko & Geld ------------------------------------------------------------
     _field("lot_mode", "Risiko & Geld", "Positionsgröße",
-           "'Max. Margin': Lot-Größe wird vor jedem Trade aus der freien Margin berechnet (Hebel inklusive). "
-           "'Feste Lot-Größe': immer dieselbe Größe.",
-           "select", "max" if _LOT_RAW == "max" else "fix",
-           options=[{"value": "max", "label": "Max. Margin"}, {"value": "fix", "label": "Feste Lot-Größe"}]),
+           "Wie groß jeder Trade wird. Empfohlen: 'Risiko pro Trade' – die Lot-Größe wird so gewählt, dass "
+           "ein Stop-Loss höchstens den eingestellten Anteil deines Kontos kostet.",
+           "select", _LOT_MODE_DEFAULT,
+           options=[{"value": "risk", "label": "Risiko pro Trade (empfohlen)",
+                     "help": "Ein Stop-Loss kostet höchstens x % des Kontos (bei 1.500 € und 1 % ≈ 15 €)."},
+                    {"value": "fix", "label": "Feste Lot-Größe",
+                     "help": "Immer dieselbe Lot-Größe – das Risiko schwankt mit dem Stop-Loss-Abstand."},
+                    {"value": "max", "label": "Maximale Margin (sehr riskant!)",
+                     "help": "Nutzt fast die ganze freie Margin – ein einziger Stop-Loss kann mehrere hundert "
+                             "Euro kosten."}]),
+    _field("RISK_PER_TRADE_PCT", "Risiko & Geld", "Risiko pro Trade",
+           "So viel Prozent deines Eigenkapitals kostet ein Stop-Loss höchstens (inkl. Spread). Passt "
+           "selbst die kleinste Lot-Größe nicht in dieses Budget, lässt der Bot den Trade aus – er rundet nie "
+           "auf. Bei News-Vorsicht wird das Risiko halbiert.",
+           "number", _env_float("RISK_PER_TRADE_PCT", 1.0), min=0.1, max=5, step=0.1, unit="%",
+           show_if={"key": "lot_mode", "value": "risk"}),
     _field("LOT_FIXED", "Risiko & Geld", "Feste Lot-Größe",
-           "Nur bei 'Feste Lot-Größe': Lots pro Trade (0,01 = kleinste Größe).",
-           "number", 0.05 if _LOT_RAW == "max" else _env_float("LOT_SIZE", 0.05),
-           min=0.01, max=100, step=0.01, unit="Lot", show_if={"key": "lot_mode", "value": "fix"}),
+           "Lots pro Trade (0,01 = kleinste Größe). Bei Gold bewegt 1 Lot ≈ 100 USD je 1 USD Kursbewegung.",
+           "number", _LOT_FIXED_DEFAULT, min=0.01, max=100, step=0.01, unit="Lot",
+           show_if={"key": "lot_mode", "value": "fix"}),
     _field("MARGIN_USAGE", "Risiko & Geld", "Margin-Einsatz",
-           "Nur bei 'Max. Margin': Anteil der freien Margin, der für einen Trade verwendet wird.",
+           "Anteil der freien Margin, der für einen Trade verwendet wird (Hebel inklusive). Bei 'Risiko pro "
+           "Trade' wirkt dieser Wert nur noch als Obergrenze.",
            "number", _env_float("MARGIN_USAGE", 0.90), min=0.05, max=0.95, step=0.05, unit="%",
-           percent=True, show_if={"key": "lot_mode", "value": "max"}),
+           percent=True, show_if={"key": "lot_mode", "value": "max"},
+           warning="Sehr riskant: Bei 90 % Margin kostet ein einziger Stop-Loss schnell mehrere hundert Euro – "
+                   "so sind die großen Tagesverluste entstanden."),
     _field("EQUITY_STOP", "Risiko & Geld", "Kapital-Untergrenze",
            "Bei diesem Kontostand ist Schluss: Die Lot-Größe wird so begrenzt, dass ein Stop-Loss das Konto "
            "nie darunter bringt. Wird die Grenze erreicht, schließt der Bot alles und handelt nicht mehr. "
            "Betrag in Kontowährung, 0 = aus.",
            "number", _env_float("EQUITY_STOP", 0.0), min=0, max=None, step=10, unit="€"),
-    _field("DAILY_LOSS_LIMIT", "Risiko & Geld", "Tagesverlust-Limit",
-           "Erreicht der heutige Verlust diesen Betrag, eröffnet der Bot bis morgen keine neuen Trades. "
+    _field("DAILY_LOSS_LIMIT_PCT", "Risiko & Geld", "Tagesverlust-Limit (%)",
+           "Erreicht der heutige realisierte Verlust diesen Anteil der Balance zu Tagesbeginn, eröffnet der "
+           "Bot bis morgen keine neuen Trades (3 % von 1.500 € = 45 €). 0 = aus.",
+           "number", _env_float("DAILY_LOSS_LIMIT_PCT", 3.0), min=0, max=20, step=0.5, unit="%"),
+    _field("DAILY_LOSS_LIMIT", "Risiko & Geld", "Tagesverlust-Limit (Betrag)",
+           "Zusätzliche Grenze als fester Betrag in Kontowährung – es gilt der kleinere der beiden Werte. "
            "0 = aus.",
            "number", _env_float("DAILY_LOSS_LIMIT", 75.0), min=0, max=None, step=5, unit="€"),
     _field("DAILY_PROFIT_TARGET", "Risiko & Geld", "Tagesziel",
@@ -184,6 +263,87 @@ SCHEMA: List[Dict[str, Any]] = [
            "'Auto' nimmt den Wert der Tageszeit (Nacht 35 %, Tag 25 %).",
            "number", _env_opt_float("MAX_COST_RATIO"), min=0.05, max=0.8, step=0.05, unit="%",
            percent=True, nullable=True, null_label="Auto (Profil)"),
+
+    # --- Vorsicht & Qualität ---------------------------------------------------------
+    _field("CAUTION_LEVEL", "Vorsicht & Qualität", "Vorsichtsstufe",
+           "Legt fest, wie wählerisch der Bot ist: Mindest-Signalstärke, Bestätigungszeit, Chance/Risiko, "
+           "Trades pro Stunde/Tag und Pausen nach Verlusten. Die Felder darunter auf 'Auto (Stufe)' übernehmen "
+           "den Wert der Stufe. Mehr Vorsicht heißt deutlich weniger Trades – Gewinne garantiert keine Stufe.",
+           "select", _env_caution(),
+           options=[{"value": "normal", "label": "Normal",
+                     "help": "Bis 4 Trades/Std. und 15/Tag, Pause nach 3 Verlusten in Folge."},
+                    {"value": "vorsichtig", "label": "Vorsichtig (empfohlen)",
+                     "help": "Bis 2 Trades/Std. und 8/Tag, strengere Signale, Modelle müssen sich erst im "
+                             "Schattenhandel bewähren."},
+                    {"value": "sehr_vorsichtig", "label": "Sehr vorsichtig",
+                     "help": "1 Trade/Std., 4/Tag, Chance/Risiko mindestens 2 – Ausbrüche schaffen das fast "
+                             "nie, oft ist tagelang kein Trade dabei."}]),
+    _auto("MIN_SCORE_BONUS", "Vorsicht & Qualität", "Aufschlag Mindest-Signalstärke",
+          "So viel sicherer als normal muss ein Signal sein (wird auf die Mindest-Signalstärke addiert).",
+          0.0, 0.5, 0.01),
+    _auto("MAX_TRADES_PER_HOUR", "Vorsicht & Qualität", "Max. Trades pro Stunde",
+          "Mehr automatische Trades gibt es in 60 Minuten nicht (manuelle Trades zählen nicht mit).",
+          1, 20, 1, as_int=True),
+    _auto("MAX_TRADES_PER_DAY", "Vorsicht & Qualität", "Max. Trades pro Tag",
+          "Mehr automatische Trades gibt es an einem Tag nicht.",
+          1, 100, 1, as_int=True),
+    _auto("CONFIRM_SEC", "Vorsicht & Qualität", "Bestätigungszeit",
+          "So lange muss ein Signal ununterbrochen gültig bleiben, bevor gehandelt wird.",
+          0, 60, 1, unit="s"),
+    _auto("MIN_RR", "Vorsicht & Qualität", "Mindest-Chance/Risiko",
+          "Das Kursziel muss mindestens so viel mal größer sein als der Stop-Loss (1,5 = Ziel 1,5 × SL). "
+          "Das Ziel wird dafür nie künstlich vergrößert – Signale darunter werden ausgelassen.",
+          0.5, 5, 0.1),
+    _auto("COOLDOWN_AFTER_LOSS_MIN", "Vorsicht & Qualität", "Pause nach Verlust",
+          "Wartezeit in Minuten nach einem Verlust-Trade.",
+          0, 480, 1, unit="Min"),
+    _auto("LOSS_STREAK_PAUSE", "Vorsicht & Qualität", "Verluste in Folge bis zur Pause",
+          "Nach so vielen Verlusten in Folge macht der Bot eine längere Pause (0 = aus). Nach 3 Verlusten in "
+          "Folge (bei 'Sehr vorsichtig' nach 2) ist für den Tag Schluss.",
+          0, 10, 1, as_int=True),
+    _auto("LOSS_PAUSE_MIN", "Vorsicht & Qualität", "Länge der Verlust-Pause",
+          "So viele Minuten pausiert der Bot nach einer Verlustserie.",
+          0, 720, 5, unit="Min"),
+    _field("TREND_FILTER", "Vorsicht & Qualität", "Trendfilter (M5/M15)",
+           "Ausbrüche nur in Richtung des übergeordneten Trends (15-Minuten-Kerzen), Rücksetzer nie gegen "
+           "einen klaren Trend handeln.",
+           "bool", _env_bool("TREND_FILTER", True)),
+    _field("SHADOW_QUALITY", "Vorsicht & Qualität", "Qualitätskontrolle (Schattenhandel)",
+           "Jedes Signal wird zuerst ohne Geld 'im Schatten' mitverfolgt. Ein Modell handelt erst echt, wenn "
+           "es dort genug Ergebnisse mit positivem Schnitt hat (Anzeige 'lernt noch 3/8').",
+           "bool", _env_bool("SHADOW_QUALITY", True)),
+
+    # --- News -------------------------------------------------------------------------
+    _field("NEWS_ENABLED", "News", "News beachten",
+           "Wirtschaftskalender, FinancialJuice-Schlagzeilen und Trump-Posts berücksichtigen. Die Einstufung "
+           "ist eine grobe Stichwort-Auswertung inoffizieller Quellen – sie macht den Bot vorsichtiger, sagt "
+           "aber keine Kurse voraus.",
+           "bool", _env_bool("NEWS_ENABLED", True)),
+    _field("NEWS_CALENDAR", "News", "Wirtschaftskalender",
+           "Wichtige US-Termine (z. B. Inflation, Arbeitsmarkt, Fed) aus dem ForexFactory-Kalender.",
+           "bool", _env_bool("NEWS_CALENDAR", True), enabled_if={"key": "NEWS_ENABLED", "value": True}),
+    _field("NEWS_HEADLINES", "News", "FinancialJuice-Schlagzeilen",
+           "Eilmeldungen aus den Finanzmärkten (jede Minute abgefragt).",
+           "bool", _env_bool("NEWS_HEADLINES", True), enabled_if={"key": "NEWS_ENABLED", "value": True}),
+    _field("NEWS_TRUMP", "News", "Trump-Posts",
+           "Posts von Donald Trump (Archiv-Spiegel von Truth Social, kann verzögert sein).",
+           "bool", _env_bool("NEWS_TRUMP", True), enabled_if={"key": "NEWS_ENABLED", "value": True}),
+    _field("NEWS_BLACKOUT_BEFORE_MIN", "News", "Sperre vor wichtigem Termin",
+           "So viele Minuten vor einem wichtigen US-Termin keine neuen Trades.",
+           "number", _env_float("NEWS_BLACKOUT_BEFORE_MIN", 15.0), min=0, max=240, step=1, unit="Min",
+           enabled_if={"key": "NEWS_ENABLED", "value": True}),
+    _field("NEWS_BLACKOUT_AFTER_MIN", "News", "Sperre nach wichtigem Termin",
+           "So viele Minuten nach dem Termin keine neuen Trades (der Kurs springt oft heftig).",
+           "number", _env_float("NEWS_BLACKOUT_AFTER_MIN", 30.0), min=0, max=240, step=1, unit="Min",
+           enabled_if={"key": "NEWS_ENABLED", "value": True}),
+    _field("NEWS_CLOSE_BEFORE_HIGH", "News", "Vor wichtigen Terminen schließen",
+           "Offene Bot-Positionen 2 Minuten vor einem wichtigen US-Termin schließen.",
+           "bool", _env_bool("NEWS_CLOSE_BEFORE_HIGH", True), enabled_if={"key": "NEWS_ENABLED", "value": True}),
+    _field("NEWS_TRUMP_PAUSE_MIN", "News", "Vorsicht nach Trump-Post",
+           "So viele Minuten nach einem Trump-Post vorsichtiger handeln (bei Zöllen, Fed, China, Krieg … "
+           "gar nicht).",
+           "number", _env_float("NEWS_TRUMP_PAUSE_MIN", 20.0), min=0, max=240, step=1, unit="Min",
+           enabled_if={"key": "NEWS_ENABLED", "value": True}),
 
     # --- Positions-Management --------------------------------------------------------
     _field("BREAKEVEN_ENABLED", "Positions-Management", "Einstand sichern",
@@ -217,22 +377,25 @@ SCHEMA: List[Dict[str, Any]] = [
            "bool", False, scope="app",
            warning="Nur mit Netzteil und guter Belüftung! Admin-Passwort erforderlich."),
     _field("notifications", "App & Mac", "Mitteilungen",
-           "macOS-Mitteilung bei eröffneten/geschlossenen Trades und wenn der Bot stoppt.",
+           "macOS-Mitteilung bei eröffneten/geschlossenen Trades, Schutz-Pausen, News-Stopps und wenn der Bot "
+           "stoppt.",
            "bool", True, scope="app"),
-    _field("sounds", "App & Mac", "Retro-Töne",
-           "Pieptöne in der Oberfläche bei Trades, Gewinn, Verlust und Alarm.",
+    _field("sounds", "App & Mac", "Töne",
+           "Kurze, leise Töne in der Oberfläche bei Trades, Gewinn, Verlust und Warnungen.",
            "bool", True, scope="app"),
     _field("autostart_login", "App & Mac", "Beim Anmelden starten",
            "Die App startet nach dem Anmelden am Mac automatisch im Hintergrund.",
            "bool", False, scope="app"),
     _field("theme", "App & Mac", "Farbschema",
-           "Farbe der Bildschirmschrift.",
-           "select", "green", scope="app",
-           options=[{"value": "green", "label": "Phosphor Grün"}, {"value": "amber", "label": "Bernstein"},
-                    {"value": "blue", "label": "Eisblau"}]),
-    _field("crt_effects", "App & Mac", "Röhrenmonitor-Effekte",
-           "Scanlines, Leuchten und leichtes Flimmern wie bei einem alten Monitor.",
-           "bool", True, scope="app"),
+           "Dunkle oder helle Oberfläche.",
+           "select", "dark", scope="app",
+           options=[{"value": "dark", "label": "Schwarz"}, {"value": "light", "label": "Weiß"}]),
+
+    # --- Versteckt (nicht in der Oberfläche, aber in settings.json erlaubt) -------------
+    _field("TICK_POLL_INTERVAL_MS", "Intern", "Kursabfrage-Intervall",
+           "Wie oft der Bot neue Kurse abfragt (Millisekunden). Kleine Werte lassen den Mac heiß werden.",
+           "number", _env_float("TICK_POLL_INTERVAL_MS", 50.0), min=0, max=1000, step=1, unit="ms",
+           hidden=True),
 ]
 
 _FIELDS: Dict[tuple, Dict[str, Any]] = {(f["scope"], f["key"]): f for f in SCHEMA}
@@ -246,12 +409,13 @@ _ENV_LOCK = threading.Lock()
 # =============================================================================
 #  Werte prüfen / umwandeln
 # =============================================================================
-def _fmt_num(value: Optional[float], percent: bool = False) -> str:
+def _fmt_num(value: Optional[float], percent: bool = False, unit: str = "") -> str:
     if value is None:
         return "-"
     if percent:
         return f"{value * 100:g} %".replace(".", ",")
-    return f"{value:g}".replace(".", ",")
+    text = f"{value:g}".replace(".", ",")
+    return f"{text} {unit}" if unit else text
 
 
 def _coerce(field: Dict[str, Any], value: Any, check_range: bool = True) -> Any:
@@ -294,12 +458,13 @@ def _coerce(field: Dict[str, Any], value: Any, check_range: bool = True) -> Any:
         if not math.isfinite(number):
             raise ValueError(f"„{label}“: bitte eine endliche Zahl eingeben")
         if check_range:
-            lo, hi, pct = field.get("min"), field.get("max"), bool(field.get("percent"))
+            lo, hi = field.get("min"), field.get("max")
+            pct, unit = bool(field.get("percent")), str(field.get("unit") or "")
             if (lo is not None and number < lo - 1e-9) or (hi is not None and number > hi + 1e-9):
                 if hi is None:
-                    raise ValueError(f"„{label}“: Wert muss mindestens {_fmt_num(lo, pct)} sein")
-                raise ValueError(f"„{label}“: Wert muss zwischen {_fmt_num(lo, pct)} und "
-                                 f"{_fmt_num(hi, pct)} liegen")
+                    raise ValueError(f"„{label}“: Wert muss mindestens {_fmt_num(lo, pct, unit)} sein")
+                raise ValueError(f"„{label}“: Wert muss zwischen {_fmt_num(lo, pct, unit)} und "
+                                 f"{_fmt_num(hi, pct, unit)} liegen")
         number = round(number, 6)
         return int(number) if number.is_integer() and abs(number) < 1e15 else number
 
@@ -335,17 +500,29 @@ def _coerce(field: Dict[str, Any], value: Any, check_range: bool = True) -> Any:
     raise ValueError(f"„{label}“: unbekannter Feldtyp {ftype}")
 
 
-def defaults() -> Dict[str, Dict[str, Any]]:
+def defaults() -> Dict[str, Any]:
     """Standardwerte (env-Felder aus der .env / Umgebung beim Programmstart)."""
-    return copy.deepcopy(_DEFAULTS)
+    data: Dict[str, Any] = copy.deepcopy(_DEFAULTS)
+    data["notice"] = ""
+    return data
 
 
-def normalize(data: Any) -> Dict[str, Dict[str, Any]]:
+def _notice_of(data: Any) -> str:
+    if not isinstance(data, dict):
+        return ""
+    notice = data.get("notice")
+    if isinstance(notice, dict):
+        notice = notice.get("text")
+    return str(notice).strip()[:1000] if isinstance(notice, str) else ""
+
+
+def normalize(data: Any, quiet: bool = False) -> Dict[str, Any]:
     """Vollständige Struktur: fehlende Felder mit Standardwerten auffüllen,
-    unbekannte und ungültige Einträge verwerfen."""
+    unbekannte und ungültige Einträge verwerfen (und loggen)."""
     result = defaults()
     if not isinstance(data, dict):
         return result
+    result["notice"] = _notice_of(data)
     for scope in ("env", "app"):
         section = data.get(scope)
         if not isinstance(section, dict):
@@ -353,46 +530,133 @@ def normalize(data: Any) -> Dict[str, Dict[str, Any]]:
         for key, value in section.items():
             field = _FIELDS.get((scope, key))
             if field is None:
-                log.warning("Unbekannte Einstellung %s.%s in settings.json wird ignoriert", scope, key)
+                if not quiet:
+                    log.warning("Unbekannte Einstellung %s.%s in settings.json wird ignoriert", scope, key)
                 continue
             try:
                 result[scope][key] = _coerce(field, value, check_range=False)
             except ValueError as exc:
-                log.warning("Ungültiger Wert in settings.json ignoriert: %s", exc)
+                if not quiet:
+                    log.warning("Ungültiger Wert in settings.json ignoriert: %s", exc)
     return result
+
+
+# =============================================================================
+#  Migration alter settings.json (schema_version fehlt/1 -> 2)
+# =============================================================================
+def _version_of(raw: Any) -> int:
+    if not isinstance(raw, dict):
+        return 1
+    try:
+        return int(raw.get("schema_version") or 1)
+    except (TypeError, ValueError):
+        return 1
+
+
+def migrate(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
+    """Rohinhalt einer settings.json (None = keine Datei) -> (vollständige v2-Daten, Änderungen als Text).
+    Wirft nie. Die Liste ist leer, wenn nichts migriert werden musste."""
+    notes: List[str] = []
+    version = _version_of(raw)
+    src: Dict[str, Any] = copy.deepcopy(raw) if isinstance(raw, dict) else {}
+    if version >= SCHEMA_VERSION:
+        app = src.get("app")
+        if isinstance(app, dict):
+            app.pop("crt_effects", None)
+            if str(app.get("theme", "")).lower() in OLD_THEMES:
+                app["theme"] = "dark"
+        return normalize(src), notes
+
+    for key in list(src.keys()):
+        if key not in ("env", "app", "notice", "schema_version"):
+            log.warning("Unbekannter Eintrag „%s“ in settings.json wird verworfen", key)
+            notes.append(f"Unbekannter Eintrag „{key}“ verworfen")
+            src.pop(key, None)
+    app = src.get("app") if isinstance(src.get("app"), dict) else {}
+    src["app"] = app
+    env = src.get("env") if isinstance(src.get("env"), dict) else {}
+    src["env"] = env
+    if "crt_effects" in app:
+        app.pop("crt_effects", None)
+        notes.append("Röhrenmonitor-Effekte entfernt (neues Design)")
+    theme = str(app.get("theme", "") or "").strip().lower()
+    if theme and theme not in ("dark", "light"):
+        app["theme"] = "dark"
+        notes.append(f"Farbschema „{theme}“ → Schwarz")
+
+    data = normalize(src)
+    env_n = data["env"]
+    if env_n.get("lot_mode") == "max":
+        env_n["lot_mode"] = "risk"
+        env_n["RISK_PER_TRADE_PCT"] = 1.0
+        env_n["DAILY_LOSS_LIMIT_PCT"] = 3.0
+        env_n["CAUTION_LEVEL"] = "vorsichtig"
+        data["notice"] = SAFETY_NOTICE
+        notes.append("Sicherheits-Update: Positionsgröße „Maximale Margin“ → „Risiko pro Trade“ 1 %, "
+                     "Tagesverlust-Limit 3 %, Vorsichtsstufe „vorsichtig“")
+    tick = env_n.get("TICK_POLL_INTERVAL_MS")
+    if isinstance(tick, (int, float)) and tick < 20:
+        env_n["TICK_POLL_INTERVAL_MS"] = 50
+        notes.append(f"Kursabfrage-Intervall {tick:g} ms → 50 ms (weniger Hitze am Mac)")
+    notes.append(f"Einstellungen auf Version {SCHEMA_VERSION} umgestellt")
+    return data, notes
 
 
 # =============================================================================
 #  Öffentliche API
 # =============================================================================
-def load_settings(path: Any = None) -> Dict[str, Dict[str, Any]]:
-    """settings.json laden; fehlende Datei/Felder = Standardwerte. Wirft nie."""
+def load_settings_ex(path: Any = None, write: bool = True) -> Tuple[Dict[str, Any], List[str]]:
+    """settings.json laden und bei Bedarf einmalig migrieren (und gleich speichern).
+    Rückgabe (Daten, Migrationshinweise). Wirft nie."""
     file = Path(path) if path else SETTINGS_FILE
-    if not file.exists():
-        return defaults()
-    try:
-        raw = json.loads(file.read_text(encoding="utf-8") or "{}")
-    except (OSError, ValueError) as exc:
-        log.warning("settings.json ist nicht lesbar (%s) - verwende Standardwerte", exc)
-        return defaults()
-    return normalize(raw)
+    raw: Any = None
+    if file.exists():
+        try:
+            raw = json.loads(file.read_text(encoding="utf-8") or "{}")
+        except (OSError, ValueError) as exc:
+            log.warning("settings.json ist nicht lesbar (%s) - verwende Standardwerte", exc)
+            backup = file.with_name(file.name + ".bak")
+            try:
+                os.replace(file, backup)
+                log.warning("Defekte settings.json gesichert als %s", backup.name)
+            except OSError:
+                write = False   # defekte Datei nicht überschreiben, wenn sie nicht gesichert werden konnte
+            raw = None
+        if raw is not None and not isinstance(raw, dict):
+            log.warning("settings.json hat ein unerwartetes Format - verwende Standardwerte")
+            raw = None
+    data, notes = migrate(raw)
+    if notes and write:
+        try:
+            save_settings(file, data)
+        except OSError as exc:
+            log.warning("Umgestellte Einstellungen konnten nicht gespeichert werden: %s", exc)
+    return data, notes
+
+
+def load_settings(path: Any = None) -> Dict[str, Any]:
+    """settings.json laden (inkl. einmaliger Migration); fehlende Datei/Felder = Standardwerte. Wirft nie."""
+    return load_settings_ex(path)[0]
 
 
 def save_settings(path: Any, data: Dict[str, Any]) -> None:
     """Atomar speichern. env: nur Werte, die von der .env abweichen; app: alle Werte."""
     file = Path(path) if path else SETTINGS_FILE
     full = normalize(data)
-    out = {
+    out: Dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
         "env": {k: v for k, v in full["env"].items() if v != _DEFAULTS["env"].get(k)},
         "app": full["app"],
     }
+    if full.get("notice"):
+        out["notice"] = full["notice"]
     file.parent.mkdir(parents=True, exist_ok=True)
     tmp = file.with_name(file.name + ".tmp")
     tmp.write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, file)
 
 
-def merge_settings(current: Dict[str, Any], patch: Any) -> Dict[str, Dict[str, Any]]:
+def merge_settings(current: Dict[str, Any], patch: Any) -> Dict[str, Any]:
     """Änderungen (Patch {"env": {...}, "app": {...}}) übernehmen und prüfen.
     Unbekannte Bereiche/Felder und ungültige Werte -> ValueError (deutsch).
     Unveränderte Werte werden nicht erneut gegen die Grenzen geprüft."""
@@ -411,6 +675,8 @@ def merge_settings(current: Dict[str, Any], patch: Any) -> Dict[str, Dict[str, A
         for key, value in values.items():
             field = _FIELDS.get((scope, key))
             if field is None:
+                if scope == "app" and key == "crt_effects":
+                    continue   # ältere Oberfläche: Röhrenmonitor-Effekte gibt es nicht mehr
                 raise ValueError(f"Unbekannte Einstellung: {key}")
             old = result[scope].get(key)
             loose = _coerce(field, value, check_range=False)
@@ -422,7 +688,7 @@ def merge_settings(current: Dict[str, Any], patch: Any) -> Dict[str, Dict[str, A
 
 def env_overlay(data: Dict[str, Any]) -> Dict[str, str]:
     """env-Felder als Strings für os.environ (lot_mode/LOT_FIXED -> LOT_SIZE)."""
-    env = normalize(data)["env"]
+    env = normalize(data, quiet=True)["env"]
     out: Dict[str, str] = {}
     for field in SCHEMA:
         if field["scope"] != "env":
@@ -439,10 +705,13 @@ def env_overlay(data: Dict[str, Any]) -> Dict[str, str]:
             out[key] = ""
         else:
             out[key] = str(value)
-    if env.get("lot_mode") == "max":
+    mode = env.get("lot_mode")
+    if mode == "max":
         out["LOT_SIZE"] = "max"
-    else:
+    elif mode == "fix":
         out["LOT_SIZE"] = str(env.get("LOT_FIXED") or 0.05)
+    else:
+        out["LOT_SIZE"] = "risk"
     return out
 
 
@@ -468,13 +737,21 @@ def build_config(data: Dict[str, Any]) -> Config:
 
 
 def public_settings(data: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-    """Werte für die Oberfläche - enthält keine Zugangsdaten (nur Felder aus SCHEMA)."""
-    return normalize(data)
+    """Werte für die Oberfläche - nur sichtbare Felder aus SCHEMA (keine Zugangsdaten, kein Hinweis)."""
+    full = normalize(data, quiet=True)
+    out: Dict[str, Dict[str, Any]] = {"env": {}, "app": {}}
+    for field in SCHEMA:
+        if field.get("hidden"):
+            continue
+        out[field["scope"]][field["key"]] = full[field["scope"]].get(field["key"])
+    return out
 
 
 def schema() -> List[Dict[str, Any]]:
-    return copy.deepcopy(SCHEMA)
+    """SCHEMA für die Oberfläche (ohne versteckte Felder)."""
+    return [copy.deepcopy(f) for f in SCHEMA if not f.get("hidden")]
 
 
-__all__ = ["SCHEMA", "GROUPS", "SETTINGS_FILE", "ConfigError", "load_settings", "save_settings",
-           "merge_settings", "build_config", "public_settings", "env_overlay", "defaults", "schema"]
+__all__ = ["SCHEMA", "GROUPS", "SETTINGS_FILE", "SCHEMA_VERSION", "SAFETY_NOTICE", "ConfigError",
+           "load_settings", "load_settings_ex", "save_settings", "merge_settings", "migrate", "build_config",
+           "public_settings", "env_overlay", "defaults", "normalize", "schema"]
