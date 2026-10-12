@@ -281,7 +281,7 @@ def load_config() -> Config:
         breakout_buffer=_float("BREAKOUT_BUFFER", 0.05),
         min_range=_float("MIN_RANGE", 0.30),
         cooldown_sec=_float("COOLDOWN_SEC", 10.0),
-        tick_poll_interval_ms=_float("TICK_POLL_INTERVAL_MS", 50.0),
+        tick_poll_interval_ms=_float("TICK_POLL_INTERVAL_MS", 2.0),
         min_ticks_in_window=_int("MIN_TICKS_IN_WINDOW", 20),
 
         log_level=_str("LOG_LEVEL", "INFO").upper(),

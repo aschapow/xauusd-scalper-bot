@@ -25,7 +25,6 @@ from __future__ import annotations
 # * Sicherheits-Update: Steht die Positionsgröße effektiv auf "max" (aus .env oder
 #   settings.json), wird auf "Risiko pro Trade" mit 1 % umgestellt, Tagesverlust-
 #   Limit 3 %, Vorsichtsstufe "vorsichtig" - mit einmaligem Hinweis (notice).
-# * TICK_POLL_INTERVAL_MS < 20 -> 50 (Mac wird sonst heiß).
 # * Unbekannte Einträge alter Dateien werden verworfen und geloggt (kein Absturz).
 
 import copy
@@ -411,11 +410,10 @@ SCHEMA: List[Dict[str, Any]] = [
            "select", "dark", scope="app",
            options=[{"value": "dark", "label": "Schwarz"}, {"value": "light", "label": "Weiß"}]),
 
-    # --- Versteckt (nicht in der Oberfläche, aber in settings.json erlaubt) -------------
-    _field("TICK_POLL_INTERVAL_MS", "Intern", "Kursabfrage-Intervall",
-           "Wie oft der Bot neue Kurse abfragt (Millisekunden). Kleine Werte lassen den Mac heiß werden.",
-           "number", _env_float("TICK_POLL_INTERVAL_MS", 50.0), min=0, max=1000, step=1, unit="ms",
-           hidden=True),
+    _field("TICK_POLL_INTERVAL_MS", "App & Mac", "Kursabfrage-Intervall",
+           "Wie oft der Bot neue Kurse abfragt (Millisekunden). 2 ms = schnellste Reaktion (der Mac wird "
+           "anfangs etwas wärmer), 50 ms = sparsamer und kühler.",
+           "number", _env_float("TICK_POLL_INTERVAL_MS", 2.0), min=0, max=1000, step=1, unit="ms"),
 ]
 
 _FIELDS: Dict[tuple, Dict[str, Any]] = {(f["scope"], f["key"]): f for f in SCHEMA}
@@ -625,10 +623,6 @@ def migrate(raw: Any) -> Tuple[Dict[str, Any], List[str]]:
         data["notice"] = SAFETY_NOTICE
         notes.append("Sicherheits-Update: Positionsgröße „Maximale Margin“ → „Risiko pro Trade“ 1 %, "
                      "Tagesverlust-Limit 3 %, Vorsichtsstufe „vorsichtig“")
-    tick = env_n.get("TICK_POLL_INTERVAL_MS")
-    if isinstance(tick, (int, float)) and tick < 20:
-        env_n["TICK_POLL_INTERVAL_MS"] = 50
-        notes.append(f"Kursabfrage-Intervall {tick:g} ms → 50 ms (weniger Hitze am Mac)")
     notes.append(f"Einstellungen auf Version {SCHEMA_VERSION} umgestellt")
     return data, notes
 

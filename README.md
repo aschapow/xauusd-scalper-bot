@@ -26,7 +26,7 @@ Desktop-App und Text-Dashboard.
 * **News:** Vor wichtigen US-Terminen (Inflation, Arbeitsmarkt, Fed …) und nach Eilmeldungen oder
   Trump-Posts mit Markt-Bezug pausiert der Bot, bei unklarer Lage handelt er mit halbem Risiko.
 * **Neues Design:** modernes Schwarz/Weiß-Dashboard (oder hell), keine Dauer-Animationen.
-* **Weniger Hitze:** Kurse werden alle 50 ms statt alle 2 ms abgefragt.
+* **Kursabfrage einstellbar:** Einstellungen → App & Mac → Kursabfrage-Intervall (Standard 2 ms, 50 ms = kühler).
 
 ## Desktop-App (ohne Terminal)
 
@@ -349,5 +349,4 @@ Dann in einem zweiten Terminal (natives macOS-Python): `python main.py`
 
 Jede Ausführung loggt `Tick empfangen → Order platziert in X ms` sowie die reine
 `order_send`-Roundtrip-Zeit. Alle MT5-Aufrufe laufen über einen dedizierten Worker-Thread, die
-asyncio-Loop blockiert nie. `TICK_POLL_INTERVAL_MS` steuert die Polling-Frequenz (Standard 50 ms –
-für Minuten-Trades genug; sehr kleine Werte lassen den Mac heiß werden).
+asyncio-Loop blockiert nie. `TICK_POLL_INTERVAL_MS` steuert die Polling-Frequenz (Standard 2 ms; in der App unter Einstellungen → App & Mac änderbar).
