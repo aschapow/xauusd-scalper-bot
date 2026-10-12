@@ -153,6 +153,8 @@ class TelegramNotifier:
         self._bot_name = ""
         self._bot_token_seen = ""
         self._log_keys: Dict[str, str] = {}
+        self.announce = False                      # nach Übernahme aus der .env einmal "verbunden" senden
+        self._flush_lock: Optional[asyncio.Lock] = None
         self.state_path = state_path
         self._queue: Deque[Tuple[str, str]] = deque(maxlen=QUEUE_MAX)   # (Schlüssel, Text)
         self._wake: Optional[asyncio.Event] = None
@@ -176,12 +178,19 @@ class TelegramNotifier:
             app = {}
         return app if isinstance(app, dict) else {}
 
+    def _raw_token(self) -> str:
+        """Token ohne Leerzeichen/Zeilenumbrüche (beim Kopieren aus Telegram passiert das leicht)."""
+        t = re.sub(r"\s+", "", str(self._app().get("telegram_token") or ""))
+        if t.lower().startswith("bot") and ":" in t:
+            t = t[3:]
+        return t
+
     def token(self) -> str:
-        t = str(self._app().get("telegram_token") or "").strip()
+        t = self._raw_token()
         return t if TOKEN_RX.match(t) else ""
 
     def chat_id(self) -> str:
-        c = str(self._app().get("telegram_chat_id") or "").strip()
+        c = re.sub(r"\s+", "", str(self._app().get("telegram_chat_id") or ""))
         return c if CHAT_RX.match(c) and not self._chat_bad else ""
 
     def enabled(self) -> bool:
@@ -197,7 +206,7 @@ class TelegramNotifier:
     def status(self) -> Dict[str, Any]:
         """Für den Snapshot: eingeschaltet, verbunden, letzter Fehler (nie der Token)."""
         app = self._app()
-        token_set = bool(str(app.get("telegram_token") or "").strip())
+        token_set = bool(self._raw_token())
         state = "aus"
         if bool(app.get("telegram_enabled")):
             if not token_set:
@@ -589,18 +598,23 @@ class TelegramNotifier:
         return False, desc
 
     async def _flush(self) -> None:
-        while self._queue and time.time() >= self._retry_at:
-            key, text = self._queue[0]
-            ok, err = await self.send_text(text)
-            if ok:
-                self._queue.popleft()
-                await asyncio.sleep(0.35)          # Telegram: max. ~1 Nachricht/s je Chat
-                continue
-            if self._retry_at > time.time():
-                return                              # 429: später erneut
-            self._log_once("send", f"Nachricht nicht gesendet – {err}", logging.WARNING)
-            self._queue.popleft()                   # dauerhafter Fehler: nicht endlos wiederholen
-            return
+        if self._flush_lock is None:
+            self._flush_lock = asyncio.Lock()
+        async with self._flush_lock:               # nie zwei Sender gleichzeitig (Schleife + stop())
+            while self._queue and time.time() >= self._retry_at:
+                item = self._queue[0]
+                ok, err = await self.send_text(item[1])
+                if ok:
+                    if self._queue and self._queue[0] is item:
+                        self._queue.popleft()
+                    await asyncio.sleep(0.35)      # Telegram: max. ~1 Nachricht/s je Chat
+                    continue
+                if self._retry_at > time.time():
+                    return                          # 429: später erneut
+                self._log_once("send", f"Nachricht nicht gesendet – {err}", logging.WARNING)
+                if self._queue and self._queue[0] is item:
+                    self._queue.popleft()           # dauerhafter Fehler: nicht endlos wiederholen
+                return
 
     async def _updates_loop(self) -> None:
         """Long-Polling (getUpdates): Chat automatisch erkennen und auf /status, /heute, /hilfe antworten."""
@@ -613,7 +627,7 @@ class TelegramNotifier:
                     continue
                 token = self.token()
                 if not token:
-                    raw = str(self._app().get("telegram_token") or "").strip()
+                    raw = self._raw_token()
                     self._log_once("token", "Bot-Token ungültig – bitte den kompletten Token aus @BotFather kopieren "
                                             "(Form 123456789:AA…)" if raw else "Bot-Token fehlt (Einstellungen → "
                                             "Telegram)", logging.WARNING)
@@ -649,6 +663,11 @@ class TelegramNotifier:
         self._log_keys.pop("token", None)
         if self.chat_id():
             self._log_once("state", f"verbunden mit Bot @{self._bot_name}")
+            if self.announce:
+                self.announce = False
+                await self.send_text("✅ <b>Gold Scalper ist verbunden.</b>\nDu bekommst hier Gewinn/Verlust je Trade, "
+                                     "einen Bericht je Handelszone (Asien, Europa, USA) und den Tagesbericht.\n\n"
+                                     + self._help_text())
         else:
             self._log_once("state", f"Bot @{self._bot_name} gefunden – schreib ihm in Telegram einmal „Hallo“ "
                                     "(bzw. tippe auf „Starten“)")

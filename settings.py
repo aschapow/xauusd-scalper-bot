@@ -669,6 +669,8 @@ def _coerce(field: Dict[str, Any], value: Any, check_range: bool = True) -> Any:
 
     if ftype == "password":
         raw = "" if value is None else str(value)
+        if field["key"] in ("telegram_token", "ai_api_key"):
+            raw = re.sub(r"\s+", "", raw)          # Umbrüche/Leerzeichen beim Kopieren entfernen
         if "\n" in raw or "\r" in raw or len(raw) > 128:
             raise ValueError(f"„{label}“: ungültiges Passwort")
         return raw

@@ -389,6 +389,7 @@ class BotRuntime:
             await self.news.start()
         except Exception as exc:  # pragma: no cover - News dürfen den Server nie verhindern
             log.warning("News-Abruf konnte nicht gestartet werden: %r", exc)
+        await self._import_env_telegram()
         try:
             await self.telegram.start()
         except Exception as exc:  # pragma: no cover - Telegram darf den Server nie verhindern
@@ -831,6 +832,30 @@ class BotRuntime:
         if news.get("level"):
             lines.append(f"News: {news.get('level')}" + (f" – {news.get('reason')}" if news.get("reason") else ""))
         return "\n".join(lines)
+
+    async def _import_env_telegram(self) -> None:
+        """TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID aus der .env einmalig in die Einstellungen übernehmen
+        (nur wenn dort noch kein Token steht – danach gilt allein der Schalter in den Einstellungen)."""
+        token = re.sub(r"\s+", "", os.environ.get("TELEGRAM_BOT_TOKEN", ""))
+        app = self.settings.get("app") or {}
+        stored = re.sub(r"\s+", "", str(app.get("telegram_token") or ""))
+        stored_ok = bool(re.match(r"^\d{5,12}:[A-Za-z0-9_-]{30,64}$", stored))
+        if not token or stored_ok:
+            return                          # gültiger Token in den Einstellungen hat Vorrang
+        patch: Dict[str, Any] = {"telegram_enabled": True, "telegram_token": token}
+        chat = re.sub(r"\s+", "", os.environ.get("TELEGRAM_CHAT_ID", ""))
+        if re.match(r"^-?\d{1,20}$", chat):
+            patch["telegram_chat_id"] = chat
+            self.telegram.announce = True   # nach dem Start einmal "verbunden" schicken
+        try:
+            base = {"env": dict(self.settings.get("env") or {}), "app": dict(app),
+                    "notice": self.settings.get("notice") or ""}
+            new = settings_mod.merge_settings(base, {"app": patch})
+            settings_mod.save_settings(self.settings_path, new)
+            self.settings = new
+            log.info("Telegram: Bot-Token aus der .env übernommen und eingeschaltet")
+        except Exception as exc:
+            log.warning("Telegram: Token aus der .env nicht übernommen (%s)", exc)
 
     async def _tg_save_chat(self, chat_id: str) -> None:
         """Automatisch erkannte Telegram-Chat-ID dauerhaft speichern."""
