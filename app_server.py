@@ -213,6 +213,7 @@ class AppServer:
         r.add_get("/api/settings", self.api_settings_get)
         r.add_get("/api/trades.csv", self.api_trades_csv)
         r.add_post("/api/bot/start", self.api_start)
+        r.add_post("/api/bot/risk", self.api_risk)
         r.add_post("/api/bot/stop", self.api_stop)
         r.add_post("/api/bot/pause", self.api_pause)
         r.add_post("/api/bot/panic", self.api_panic)
@@ -350,8 +351,12 @@ class AppServer:
         return data
 
     async def api_start(self, request: web.Request) -> web.Response:
-        await self._body(request)
-        return self._reply(await self.runtime.start())
+        body = await self._body(request)
+        return self._reply(await self.runtime.start(body.get("risk_pct") if isinstance(body, dict) else None))
+
+    async def api_risk(self, request: web.Request) -> web.Response:
+        body = await self._body(request)
+        return self._reply(self.runtime.set_session_risk(body.get("pct") if isinstance(body, dict) else None))
 
     async def api_stop(self, request: web.Request) -> web.Response:
         await self._body(request)

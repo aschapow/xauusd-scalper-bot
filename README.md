@@ -93,8 +93,16 @@ finden). Tipp: Die App von dort ins Dock ziehen.
 Tastenkürzel (in Tooltips und der Hilfe): F1 Hilfe · F2 Einstellungen · F3 CSV · F5 Start · F6 Pause ·
 F7 Stop · F8 Kaufen · F9 Verkaufen · F10 Panik · F12 Beenden. Auf dem MacBook die F-Tasten mit
 gedrückter `fn`-Taste benutzen – oder einfach ⌥ + Zahl.
-Einstellungen werden in `settings.json` im Projektordner gespeichert. Die Zugangsdaten bleiben in
-`.env` und werden in der Oberfläche nie angezeigt.
+Einstellungen werden in `settings.json` im Projektordner gespeichert (nur für dich lesbar).
+
+**Konto wechseln:** **F2 → Verbindung → Handelskonto**: entweder „Aus MetaTrader übernehmen“ (der Bot
+nutzt das gerade in MT5 eingeloggte Konto) oder „Fest eingetragenes Konto“ mit Login, Passwort und
+Server. Das Passwort wird nur lokal gespeichert und nie wieder angezeigt (leer lassen = behalten).
+Hebel und Kontowährung liest der Bot automatisch aus dem verbundenen Konto.
+
+**Einsatz je Trade:** In der Steuerung wählst du vor dem Start 0,5 / 1 / 2 / 3 / 5 % des Kapitals
+(so viel kostet ein Stop-Loss höchstens; der Betrag in € steht daneben). Gilt für die laufende
+Sitzung, lässt sich auch während des Laufs ändern und springt nach **Stop** automatisch auf 1 % zurück.
 
 ### Weiterlaufen bei zugeklapptem Deckel
 

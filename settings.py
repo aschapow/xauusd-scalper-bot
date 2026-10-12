@@ -45,6 +45,7 @@ log = logging.getLogger("settings")
 SETTINGS_FILE = BASE_DIR / "settings.json"
 SCHEMA_VERSION = 2
 
+PASSWORD_SET = "__gespeichert__"   # Platzhalter: Passwort vorhanden, wird nie an die Oberfläche geschickt
 GROUPS = ["Verbindung", "Strategie", "Risiko & Geld", "Vorsicht & Qualität", "News", "Positions-Management",
           "App & Mac"]
 
@@ -186,6 +187,25 @@ SCHEMA: List[Dict[str, Any]] = [
            "Woher der Bot Kurse bekommt und wohin er Orders schickt. 'MetaTrader 5 (Brücke)' startet die "
            "Wine-Brücke zur MT5-App automatisch. 'Simulator' handelt nur zum Testen mit erfundenen Kursen.",
            "select", _BACKEND_DEFAULT, options=_backend_options(_BACKEND_DEFAULT)),
+    _field("account_mode", "Verbindung", "Handelskonto",
+           "'Aus MetaTrader übernehmen': Der Bot handelt mit dem Konto, das gerade in der MT5-App eingeloggt "
+           "ist – zum Wechseln einfach in MT5 umloggen. 'Fest eingetragen': Der Bot meldet MT5 selbst bei "
+           "diesem Konto an. Hebel und Kontowährung liest der Bot immer automatisch aus dem verbundenen Konto. "
+           "Es wird nur mit DEMO-Konten gehandelt.",
+           "select", "fixed" if _env_raw("MT5_LOGIN") else "mt5",
+           options=[{"value": "mt5", "label": "Aus MetaTrader übernehmen"},
+                    {"value": "fixed", "label": "Fest eingetragenes Konto"}]),
+    _field("MT5_LOGIN", "Verbindung", "Login (Kontonummer)",
+           "Die Kontonummer deines MT5-Demo-Kontos, z. B. 5057183058.", "text", _env_raw("MT5_LOGIN"),
+           placeholder="z. B. 5057183058", show_if={"key": "account_mode", "value": "fixed"}),
+    _field("MT5_PASSWORD", "Verbindung", "Passwort",
+           "Das Haupt-Passwort (nicht das Investor-Passwort). Wird nur auf diesem Mac gespeichert und nie "
+           "wieder angezeigt. Leer lassen = bisheriges Passwort behalten.", "password", "",
+           show_if={"key": "account_mode", "value": "fixed"}),
+    _field("MT5_SERVER", "Verbindung", "Server",
+           "Name des Handelsservers, wie er in MT5 beim Login steht.", "text",
+           _env_raw("MT5_SERVER") or "MetaQuotes-Demo", placeholder="MetaQuotes-Demo",
+           show_if={"key": "account_mode", "value": "fixed"}),
 
     # --- Strategie --------------------------------------------------------------
     _field("STRATEGY_MODE", "Strategie", "Strategie",
@@ -226,7 +246,7 @@ SCHEMA: List[Dict[str, Any]] = [
            "selbst die kleinste Lot-Größe nicht in dieses Budget, lässt der Bot den Trade aus – er rundet nie "
            "auf. Bei News-Vorsicht wird das Risiko halbiert.",
            "number", _env_float("RISK_PER_TRADE_PCT", 1.0), min=0.1, max=5, step=0.1, unit="%",
-           show_if={"key": "lot_mode", "value": "risk"}),
+           show_if={"key": "lot_mode", "value": "risk"}, hidden=True),   # wird je Sitzung im Dashboard gewählt
     _field("LOT_FIXED", "Risiko & Geld", "Feste Lot-Größe",
            "Lots pro Trade (0,01 = kleinste Größe). Bei Gold bewegt 1 Lot ≈ 100 USD je 1 USD Kursbewegung.",
            "number", _LOT_FIXED_DEFAULT, min=0.01, max=100, step=0.01, unit="Lot",
@@ -494,8 +514,19 @@ def _coerce(field: Dict[str, Any], value: Any, check_range: bool = True) -> Any:
             wanted.add(match)
         return [a for a in allowed if a in wanted]
 
+    if ftype == "password":
+        raw = "" if value is None else str(value)
+        if "\n" in raw or "\r" in raw or len(raw) > 128:
+            raise ValueError(f"„{label}“: ungültiges Passwort")
+        return raw
+
     if ftype == "text":
-        return str(value if value is not None else "").strip()[:200]
+        text = str(value if value is not None else "").strip()[:200]
+        if field["key"] == "MT5_LOGIN" and text and (not text.isdigit() or not 3 <= len(text) <= 15):
+            raise ValueError(f"„{label}“: bitte nur die Kontonummer (Ziffern) eingeben")
+        if field["key"] == "MT5_SERVER" and any(c in text for c in "\"'\\\n"):
+            raise ValueError(f"„{label}“: ungültiger Servername")
+        return text
 
     raise ValueError(f"„{label}“: unbekannter Feldtyp {ftype}")
 
@@ -653,6 +684,10 @@ def save_settings(path: Any, data: Dict[str, Any]) -> None:
     file.parent.mkdir(parents=True, exist_ok=True)
     tmp = file.with_name(file.name + ".tmp")
     tmp.write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)   # enthält evtl. das MT5-Passwort -> nur für den eigenen Benutzer lesbar
+    except OSError:
+        pass
     os.replace(tmp, file)
 
 
@@ -679,6 +714,8 @@ def merge_settings(current: Dict[str, Any], patch: Any) -> Dict[str, Any]:
                     continue   # ältere Oberfläche: Röhrenmonitor-Effekte gibt es nicht mehr
                 raise ValueError(f"Unbekannte Einstellung: {key}")
             old = result[scope].get(key)
+            if field["type"] == "password" and value in (None, "", PASSWORD_SET):
+                continue   # leer = bisheriges Passwort behalten
             loose = _coerce(field, value, check_range=False)
             if loose == old:
                 continue
@@ -694,7 +731,7 @@ def env_overlay(data: Dict[str, Any]) -> Dict[str, str]:
         if field["scope"] != "env":
             continue
         key = field["key"]
-        if key in ("lot_mode", "LOT_FIXED"):
+        if key in ("lot_mode", "LOT_FIXED", "account_mode", "MT5_LOGIN", "MT5_PASSWORD", "MT5_SERVER"):
             continue
         value = env.get(key)
         if field["type"] == "bool":
@@ -705,6 +742,16 @@ def env_overlay(data: Dict[str, Any]) -> Dict[str, str]:
             out[key] = ""
         else:
             out[key] = str(value)
+    # Konto: "mt5" = eingeloggtes MT5-Konto verwenden (kein eigener Login des Bots)
+    if env.get("account_mode") == "mt5":
+        out["MT5_LOGIN"] = ""
+    else:
+        if env.get("MT5_LOGIN"):
+            out["MT5_LOGIN"] = str(env.get("MT5_LOGIN"))
+        if env.get("MT5_SERVER"):
+            out["MT5_SERVER"] = str(env.get("MT5_SERVER"))
+        if env.get("MT5_PASSWORD"):
+            out["MT5_PASSWORD"] = str(env.get("MT5_PASSWORD"))
     mode = env.get("lot_mode")
     if mode == "max":
         out["LOT_SIZE"] = "max"
@@ -743,7 +790,10 @@ def public_settings(data: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     for field in SCHEMA:
         if field.get("hidden"):
             continue
-        out[field["scope"]][field["key"]] = full[field["scope"]].get(field["key"])
+        value = full[field["scope"]].get(field["key"])
+        if field["type"] == "password":
+            value = PASSWORD_SET if (value or _env_raw(field["key"])) else ""
+        out[field["scope"]][field["key"]] = value
     return out
 
 

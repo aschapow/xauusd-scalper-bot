@@ -140,6 +140,13 @@
           <button type="button" class="btn" data-act="stop" title="Bot stoppen (F7 · ⌥7)" disabled><svg class="ic"><use href="#i-stop"/></svg><span>Stop</span></button>
           <button type="button" class="btn panic" data-act="panic" title="Panik: pausieren und alle Bot-Positionen sofort schließen (F10 · ⌥0)" disabled><svg class="ic"><use href="#i-alert"/></svg><span>Panik</span></button>
         </div>
+        <div class="risk-pick" id="risk-pick">
+          <div class="risk-pick-h"><span>Einsatz je Trade</span><span class="meta" id="risk-eur">—</span></div>
+          <div class="seg" role="group" aria-label="Einsatz je Trade in Prozent des Kapitals">
+            <button type="button" data-risk="0.5">0,5 %</button><button type="button" data-risk="1">1 %</button><button type="button" data-risk="2">2 %</button><button type="button" data-risk="3">3 %</button><button type="button" data-risk="5">5 %</button>
+          </div>
+          <div class="risk-note">So viel deines Kapitals kostet ein Stop-Loss höchstens. Nach <b>Stop</b> wieder 1 %.</div>
+        </div>
         <div class="ctl-row two">
           <button type="button" class="btn buy" data-act="buy" title="Manuell kaufen (F8 · ⌥8)" disabled><svg class="ic"><use href="#i-up"/></svg><span>Kaufen</span></button>
           <button type="button" class="btn sell" data-act="sell" title="Manuell verkaufen (F9 · ⌥9)" disabled><svg class="ic"><use href="#i-down"/></svg><span>Verkaufen</span></button>

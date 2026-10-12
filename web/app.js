@@ -566,7 +566,7 @@
     setup: openSetup,
     csv: exportCsv,
     sound: toggleSound,
-    start: function () { return run('start', '/api/bot/start', {}, 'Start'); },
+    start: function () { return run('start', '/api/bot/start', { risk_pct: riskPick.value() }, 'Start'); },
     pause: function () {
       var p = isPaused();
       return run('pause', '/api/bot/pause', { paused: !p }, p ? 'Weiter' : 'Pause');
@@ -936,7 +936,7 @@
   function buildSetup(schema, settings) {
     var fields = schema.filter(function (f) { return f && f.key && HIDDEN_FIELDS.indexOf(f.key) < 0; }).map(function (f) {
       var n = Object.assign({}, f);
-      n.type = ['bool', 'number', 'select', 'multi', 'text'].indexOf(f.type) >= 0 ? f.type : 'text';
+      n.type = ['bool', 'number', 'select', 'multi', 'text', 'password'].indexOf(f.type) >= 0 ? f.type : 'text';
       n.group = f.group || 'Allgemein';
       n.label = f.label || f.key;
       return n;
@@ -1146,12 +1146,21 @@
     }
     function buildText(f, c, item) {
       var inp = mk('input', 'inp text');
-      inp.type = 'text';
+      var secret = f.type === 'password';
+      var stored = secret ? val[f.key] : null;   // Platzhalter vom Server ("gespeichert"), nie das Passwort
+      inp.type = secret ? 'password' : 'text';
       inp.spellcheck = false;
-      inp.autocomplete = 'off';
-      if (f.placeholder) inp.placeholder = f.placeholder;
-      inp.addEventListener('input', function () { val[f.key] = inp.value; changed(f.key); });
-      item.refresh = function () { if (inp.value !== val[f.key]) inp.value = val[f.key]; inp.disabled = !!item.disabled; };
+      inp.autocomplete = secret ? 'new-password' : 'off';
+      if (secret) inp.placeholder = stored ? 'gespeichert – leer lassen = unverändert' : 'Passwort eingeben';
+      else if (f.placeholder) inp.placeholder = f.placeholder;
+      inp.addEventListener('input', function () {
+        val[f.key] = (secret && inp.value === '') ? stored : inp.value;
+        changed(f.key);
+      });
+      item.refresh = function () {
+        if (!secret && inp.value !== val[f.key]) inp.value = val[f.key];
+        inp.disabled = !!item.disabled;
+      };
       c.appendChild(inp);
     }
     function buildNumber(f, c, item) {
@@ -1585,7 +1594,48 @@
     } else show('a-goal', false);
   }
 
+  // --- Einsatz je Trade (gilt für die Bot-Sitzung, nach Stop wieder 1 %) ---------------
+  var riskPick = (function () {
+    var pending = null, sending = false;
+    function current() {
+      var v = Number(snap().session_risk_pct);
+      return pending !== null ? pending : (isFinite(v) && v > 0 ? v : 1);
+    }
+    function render() {
+      var box = document.getElementById('risk-pick');
+      if (!box) return;
+      var v = current();
+      box.querySelectorAll('[data-risk]').forEach(function (b) {
+        b.classList.toggle('on', Math.abs(Number(b.getAttribute('data-risk')) - v) < 1e-9);
+      });
+      var acc = snap().account || {}, eq = Number(acc.equity);
+      var el = document.getElementById('risk-eur');
+      if (el) el.textContent = isFinite(eq) && eq > 0
+        ? '≈ ' + new Intl.NumberFormat('de-DE', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(eq * v / 100) + ' ' + (acc.currency || '€') + ' pro Trade'
+        : String(v).replace('.', ',') + ' % vom Kapital';
+    }
+    async function choose(v) {
+      var st = snap().status;
+      pending = v; render();
+      if (st === 'RUNNING' || st === 'PAUSED' || st === 'STARTING' || st === 'HALTED') {
+        if (sending) return;
+        sending = true;
+        try {
+          var r = await post('/api/bot/risk', { pct: v });
+          if (r && r.message) toast('Einsatz', r.message, 'up', 3000);
+        } catch (e) { toast('Einsatz', (e && e.message) || 'Konnte nicht gesetzt werden.', 'down'); }
+        finally { sending = false; pending = null; render(); }
+      }
+    }
+    document.addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('#risk-pick [data-risk]') : null;
+      if (b) choose(Number(b.getAttribute('data-risk')));
+    });
+    return { value: function () { var v = current(); pending = null; return v; }, render: render };
+  })();
+
   function renderControls() {
+    try { riskPick.render(); } catch (e) { /* Anzeige darf nie stören */ }
     var s = snap(), c = caps();
     document.querySelectorAll('[data-act]').forEach(function (b) {
       if (b.closest('.menu') || b.closest('.modal')) return;

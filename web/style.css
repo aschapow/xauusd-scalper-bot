@@ -815,3 +815,13 @@ select.inp { padding-right: 28px; }
 @media print {
   #logbar, #toasts, #overlay, .menu-wrap, .icon-btn { display: none !important; }
 }
+
+/* --- Einsatz je Trade ---------------------------------------------------- */
+.risk-pick { margin: 12px 0 10px; }
+.risk-pick-h { display: flex; justify-content: space-between; align-items: baseline; font-size: 12px; color: var(--fg-2); margin-bottom: 6px; }
+.risk-pick .seg { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; }
+.risk-pick .seg button { font: inherit; font-size: 12.5px; font-variant-numeric: tabular-nums; padding: 7px 0; border-radius: 8px; border: 1px solid var(--line-2); background: transparent; color: inherit; cursor: pointer; }
+.risk-pick .seg button:hover { border-color: var(--fg-2); }
+.risk-pick .seg button.on { background: var(--fg); color: var(--bg); border-color: var(--fg); font-weight: 600; }
+.risk-pick .risk-note { font-size: 11.5px; color: var(--fg-2); margin-top: 6px; line-height: 1.4; }
+.n-events li.n-empty, .n-heads li.n-empty { display: block; grid-template-columns: none; color: var(--fg-2); }

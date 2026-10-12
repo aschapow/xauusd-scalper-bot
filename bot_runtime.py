@@ -70,6 +70,7 @@ PRICE_POINTS = 900          # 15 min, 1 Wert pro Sekunde
 EQUITY_POINTS = 8640        # 24 h, alle 10 s
 EQUITY_SEND_MAX = 720       # an die Oberfläche (ausgedünnt)
 LOG_LINES = 500
+DEFAULT_SESSION_RISK = 1.0   # % des Kapitals je Trade nach jedem Stop
 CLOSED_IN_SNAPSHOT = 50
 JOURNAL_MAX = 5000
 NEWS_STOP_EVENT_GAP_SEC = 30 * 60     # gleicher News-Stopp-Grund höchstens alle 30 min melden
@@ -319,6 +320,7 @@ class BotRuntime:
         self._engine_started = False
         self._close_on_teardown = False
         self._paused = False
+        self.session_risk_pct = DEFAULT_SESSION_RISK   # Einsatz je Trade dieser Bot-Sitzung (Stop -> 1 %)
         self._fail_count = 0
         self._restarts = 0
         self._started_mono: Optional[float] = None
@@ -622,8 +624,39 @@ class BotRuntime:
     # =========================================================================
     #  Steuerung
     # =========================================================================
-    async def start(self) -> Dict[str, Any]:
+    @staticmethod
+    def _check_risk(pct: Any) -> float:
+        try:
+            value = float(str(pct).replace(",", "."))
+        except (TypeError, ValueError):
+            raise ValueError("Einsatz je Trade: bitte eine Zahl zwischen 0,1 und 5 % wählen")
+        if not 0.1 <= value <= 5.0:
+            raise ValueError("Einsatz je Trade: erlaubt sind 0,1 bis 5 % des Kapitals")
+        return round(value, 2)
+
+    def set_session_risk(self, pct: Any) -> Dict[str, Any]:
+        """Einsatz je Trade für die laufende/nächste Sitzung (gilt ab dem nächsten Trade)."""
+        try:
+            value = self._check_risk(pct)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        self.session_risk_pct = value
+        engine = self.engine
+        if engine is not None and dataclasses.is_dataclass(getattr(engine, "cfg", None)):
+            try:
+                engine.cfg = dataclasses.replace(engine.cfg, risk_per_trade_pct=value)
+            except Exception as exc:  # pragma: no cover
+                log.debug("Einsatz konnte nicht live gesetzt werden: %r", exc)
+        log.info("Einsatz je Trade: %s %% des Kapitals", _de(value, 1))
+        return {"ok": True, "message": f"Einsatz je Trade: {_de(value, 1)} % des Kapitals.",
+                "session_risk_pct": value}
+
+    async def start(self, risk_pct: Any = None) -> Dict[str, Any]:
         assert self._lock is not None, "startup() zuerst aufrufen"
+        if risk_pct is not None:
+            res = self.set_session_risk(risk_pct)
+            if not res.get("ok"):
+                return res
         async with self._lock:
             if self._supervisor is not None and not self._supervisor.done():
                 if self._backoff and self._want_running and self._wake is not None:
@@ -650,6 +683,7 @@ class BotRuntime:
             was_active = self._want_running or (self._supervisor is not None and not self._supervisor.done())
             await self._halt_supervisor(close_positions=True)
             await self._stop_bridge_proc()
+            self.session_risk_pct = DEFAULT_SESSION_RISK   # nach Stop automatisch wieder 1 %
             self._update_keep_awake()
             self._started_mono = None
             self._set_status("STOPPED", STATUS_LABELS["STOPPED"])
@@ -846,6 +880,13 @@ class BotRuntime:
                     await self._restart_locked("Einstellungen geändert")
             elif env_changed:
                 notes.append("Die neuen Werte gelten beim nächsten Bot-Start.")
+            acc_keys = ("account_mode", "MT5_LOGIN", "MT5_SERVER", "MT5_PASSWORD")
+            if any(old["env"].get(k) != new["env"].get(k) for k in acc_keys):
+                if new["env"].get("account_mode") == "mt5":
+                    notes.append("Konto: Der Bot nutzt ab jetzt das in MetaTrader 5 eingeloggte Konto.")
+                else:
+                    notes.append(f"Konto: Der Bot meldet MetaTrader 5 bei Konto {new['env'].get('MT5_LOGIN') or '?'} an "
+                                 "– danach in MT5 prüfen, dass 'Algo-Handel' eingeschaltet ist.")
             log.info("Einstellungen gespeichert%s", " (Bot-Neustart)" if env_changed and self._want_running else "")
             for text in warnings:
                 log.warning("%s", text)
@@ -945,6 +986,8 @@ class BotRuntime:
     async def _run_once(self) -> None:
         self._set_status("STARTING", "Lade Einstellungen …")
         cfg = settings_mod.build_config(self.settings)
+        if dataclasses.is_dataclass(cfg):
+            cfg = dataclasses.replace(cfg, risk_per_trade_pct=self.session_risk_pct)
         self.cfg = cfg
         if self._log_handler is not None:
             self._log_handler.setLevel(cfg.log_level)
@@ -1407,6 +1450,7 @@ class BotRuntime:
     def snapshot(self) -> Dict[str, Any]:
         try:
             snap = self._build_snapshot()
+            snap["session_risk_pct"] = self.session_risk_pct
         except Exception as exc:  # pragma: no cover - darf nie werfen
             log.debug("Snapshot fehlgeschlagen: %r", exc)
             snap = {"status": self.status, "status_text": self.status_text, "halted_reason": "",
