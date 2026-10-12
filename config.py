@@ -9,6 +9,11 @@ Alternativ können sie direkt in Points gesetzt werden (*_POINTS).
 v2: LOT_SIZE=risk (Standard) | max | Zahl, RISK_PER_TRADE_PCT, DAILY_LOSS_LIMIT_PCT,
 Vorsichtsstufe CAUTION_LEVEL + einzelne Governor-Werte (leer = "Auto (Stufe)", siehe
 guard.py) sowie die NEWS_*-Schalter für news.py.
+
+v3: RISK_PER_TRADE_PCT 0,1-100 (Einsatz je Trade, in der App je Sitzung wählbar), AUTO_RISK +
+AUTO_RISK_MAX_PCT (Bot darf den Einsatz bei im Schattenhandel nachgewiesener Stärke bis zu dieser
+Grenze erhöhen), METHOD_* (Handelsmethoden einzeln an/aus) und NEWS_TRADING (News-Methoden dürfen
+im Sperrfenster NACH einer Veröffentlichung handeln; false = altes Verhalten, nur Pause).
 """
 
 from __future__ import annotations
@@ -178,6 +183,17 @@ class Config:
     news_close_before_high: bool = True
     news_trump_pause_min: float = 20.0
 
+    # --- v3: Methoden & Auto-Einsatz -------------------------------------------
+    auto_risk: bool = True               # Bot darf Einsatz bei nachgewiesener Stärke erhöhen
+    auto_risk_max_pct: float = 5.0       # ... höchstens bis zu diesem Wert (% je Trade)
+    method_breakout: bool = True
+    method_reversion: bool = True
+    method_pullback: bool = True
+    method_range: bool = True
+    method_news_momentum: bool = True
+    method_news_fade: bool = True
+    news_trading: bool = True            # News-Methoden im Fenster nach einer Veröffentlichung
+
     def resolve_distances(self, point: float) -> tuple[float, float]:
         """Liefert (SL, TP) als Preis-Distanz. *_POINTS hat Vorrang vor *_DISTANCE."""
         sl = self.sl_points * point if self.sl_points is not None else self.sl_distance
@@ -207,6 +223,8 @@ ENV_KEYS = (
     "TREND_FILTER", "SHADOW_QUALITY",
     "NEWS_ENABLED", "NEWS_CALENDAR", "NEWS_HEADLINES", "NEWS_TRUMP", "NEWS_BLACKOUT_BEFORE_MIN",
     "NEWS_BLACKOUT_AFTER_MIN", "NEWS_CLOSE_BEFORE_HIGH", "NEWS_TRUMP_PAUSE_MIN",
+    "AUTO_RISK", "AUTO_RISK_MAX_PCT", "METHOD_BREAKOUT", "METHOD_REVERSION", "METHOD_PULLBACK", "METHOD_RANGE",
+    "METHOD_NEWS_MOMENTUM", "METHOD_NEWS_FADE", "NEWS_TRADING",
 )
 
 
@@ -315,6 +333,16 @@ def load_config() -> Config:
         news_blackout_after_min=_float("NEWS_BLACKOUT_AFTER_MIN", 30.0),
         news_close_before_high=_bool("NEWS_CLOSE_BEFORE_HIGH", True),
         news_trump_pause_min=_float("NEWS_TRUMP_PAUSE_MIN", 20.0),
+
+        auto_risk=_bool("AUTO_RISK", True),
+        auto_risk_max_pct=_float("AUTO_RISK_MAX_PCT", 5.0),
+        method_breakout=_bool("METHOD_BREAKOUT", True),
+        method_reversion=_bool("METHOD_REVERSION", True),
+        method_pullback=_bool("METHOD_PULLBACK", True),
+        method_range=_bool("METHOD_RANGE", True),
+        method_news_momentum=_bool("METHOD_NEWS_MOMENTUM", True),
+        method_news_fade=_bool("METHOD_NEWS_FADE", True),
+        news_trading=_bool("NEWS_TRADING", True),
     )
     _validate(cfg)
     return cfg
@@ -337,8 +365,10 @@ def _validate(cfg: Config) -> None:
         raise ConfigError(f"LOT_SIZE: Modus {cfg.lot_mode!r} unbekannt - erlaubt: risk, max oder eine Zahl")
     if not 0 < cfg.lot_size <= 100.0:
         raise ConfigError(f"LOT_SIZE={cfg.lot_size} ungültig (0 < LOT_SIZE <= 100, 'risk' oder 'max')")
-    if not 0.1 <= cfg.risk_per_trade_pct <= 5.0:
-        raise ConfigError("RISK_PER_TRADE_PCT muss zwischen 0,1 und 5 (Prozent) liegen")
+    if not 0.1 <= cfg.risk_per_trade_pct <= 100.0:
+        raise ConfigError("RISK_PER_TRADE_PCT muss zwischen 0,1 und 100 (Prozent) liegen")
+    if not 0.1 <= cfg.auto_risk_max_pct <= 100.0:
+        raise ConfigError("AUTO_RISK_MAX_PCT muss zwischen 0,1 und 100 (Prozent) liegen")
     if not 0.0 <= cfg.daily_loss_limit_pct <= 20.0:
         raise ConfigError("DAILY_LOSS_LIMIT_PCT muss zwischen 0 und 20 (Prozent) liegen (0 = aus)")
     if cfg.caution_level not in CAUTION_LEVELS:

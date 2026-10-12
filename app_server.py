@@ -351,10 +351,13 @@ class AppServer:
         return data
 
     async def api_start(self, request: web.Request) -> web.Response:
+        """POST /api/bot/start {"risk_pct": 0,1-100 (optional)} - Einsatz je Trade dieser Sitzung."""
         body = await self._body(request)
         return self._reply(await self.runtime.start(body.get("risk_pct") if isinstance(body, dict) else None))
 
     async def api_risk(self, request: web.Request) -> web.Response:
+        """POST /api/bot/risk {"pct": 0,1-100} - Einsatz je Trade live ändern (gilt ab dem nächsten Trade;
+        Prüfung und deutsche Fehlermeldung in BotRuntime.set_session_risk, nach Stop wieder 1 %)."""
         body = await self._body(request)
         return self._reply(self.runtime.set_session_risk(body.get("pct") if isinstance(body, dict) else None))
 

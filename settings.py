@@ -26,6 +26,9 @@ from __future__ import annotations
 #   settings.json), wird auf "Risiko pro Trade" mit 1 % umgestellt, Tagesverlust-
 #   Limit 3 %, Vorsichtsstufe "vorsichtig" - mit einmaligem Hinweis (notice).
 # * Unbekannte Einträge alter Dateien werden verworfen und geloggt (kein Absturz).
+#
+# v3: neue Gruppe "Methoden" (METHOD_* + NEWS_TRADING) und AUTO_RISK / AUTO_RISK_MAX_PCT in
+# "Risiko & Geld". Keine Migration nötig - fehlende Felder bekommen ihre Standardwerte.
 
 import copy
 import json
@@ -45,8 +48,8 @@ SETTINGS_FILE = BASE_DIR / "settings.json"
 SCHEMA_VERSION = 2
 
 PASSWORD_SET = "__gespeichert__"   # Platzhalter: Passwort vorhanden, wird nie an die Oberfläche geschickt
-GROUPS = ["Verbindung", "Strategie", "Risiko & Geld", "Vorsicht & Qualität", "News", "Positions-Management",
-          "App & Mac"]
+GROUPS = ["Verbindung", "Strategie", "Methoden", "Risiko & Geld", "Vorsicht & Qualität", "News",
+          "Positions-Management", "App & Mac"]
 
 SESSIONS = [
     {"value": "ASIA", "label": "Nacht (Asien)"},
@@ -208,11 +211,12 @@ SCHEMA: List[Dict[str, Any]] = [
 
     # --- Strategie --------------------------------------------------------------
     _field("STRATEGY_MODE", "Strategie", "Strategie",
-           "Adaptiv: zwei Modelle (Ausbruch + Rückkehr zum Mittelwert), SL/TP passen sich der Volatilität "
-           "und der Tageszeit an; Trendfilter und Qualitätskontrolle wirken voll. Klassisch: einfacher "
-           "Micro-Breakout mit festen Abständen – dort greifen nur Trade-Limits, Verlust-Bremse und News.",
+           "Adaptiv: mehrere Methoden (siehe 'Methoden'), die je nach Tageszeit und Nachrichtenlage "
+           "ausgewählt werden; SL/TP passen sich der Volatilität an, Trendfilter und Qualitätskontrolle "
+           "wirken voll. Klassisch: einfacher Micro-Breakout mit festen Abständen – dort greifen nur "
+           "Trade-Limits, Verlust-Bremse und News.",
            "select", _STRATEGY_DEFAULT,
-           options=[{"value": "adaptive", "label": "Adaptiv (Tag/Nacht, 2 Modelle)"},
+           options=[{"value": "adaptive", "label": "Adaptiv (mehrere Methoden)"},
                     {"value": "breakout", "label": "Klassischer Breakout"}]),
     _field("TRADE_SESSIONS", "Strategie", "Handelszeiten",
            "Nur in diesen Börsensitzungen neue Trades eröffnen. Keine Auswahl = in allen Sitzungen handeln.",
@@ -227,6 +231,44 @@ SCHEMA: List[Dict[str, Any]] = [
            "Wartezeit in Sekunden nach jedem Trade, bevor ein neues Signal gehandelt wird. Nach einem "
            "Verlust gilt zusätzlich die längere 'Pause nach Verlust' (Vorsicht & Qualität).",
            "number", _env_float("COOLDOWN_SEC", 10.0), min=0, max=600, step=1, unit="s"),
+
+    # --- Methoden (v3) -------------------------------------------------------------
+    _field("METHOD_BREAKOUT", "Methoden", "Ausbruch (Breakout)",
+           "Kauft, wenn der Kurs mit Schwung über das Hoch der letzten Sekunden steigt (Verkauf spiegelbildlich) "
+           "– nur in Richtung des übergeordneten Trends. Tagsüber stark, nachts ruht diese Methode.",
+           "bool", _env_bool("METHOD_BREAKOUT", True),
+           enabled_if={"key": "STRATEGY_MODE", "value": "adaptive"}),
+    _field("METHOD_REVERSION", "Methoden", "Rückkehr zum Mittelwert",
+           "Handelt Übertreibungen in ruhigen Phasen zurück zum Durchschnitt, sobald die Gegenbewegung "
+           "sichtbar wird. Bevorzugt nachts (dann mit halbem Einsatz).",
+           "bool", _env_bool("METHOD_REVERSION", True),
+           enabled_if={"key": "STRATEGY_MODE", "value": "adaptive"}),
+    _field("METHOD_PULLBACK", "Methoden", "Pullback im Trend",
+           "Wenn 5- und 15-Minuten-Trend in dieselbe Richtung zeigen: Einstieg nach einem Rücksetzer zur "
+           "Durchschnittslinie (EMA20 M5), sobald der Kurs wieder in Trendrichtung dreht.",
+           "bool", _env_bool("METHOD_PULLBACK", True),
+           enabled_if={"key": "STRATEGY_MODE", "value": "adaptive"}),
+    _field("METHOD_RANGE", "Methoden", "Asien-Range-Ausbruch",
+           "Spanne der Nacht (00–07 Uhr London) – zwischen 07 und 10 Uhr London wird ein bestätigter Ausbruch "
+           "daraus gehandelt. Höchstens 1 Trade je Tag und Richtung.",
+           "bool", _env_bool("METHOD_RANGE", True),
+           enabled_if={"key": "STRATEGY_MODE", "value": "adaptive"}),
+    _field("NEWS_TRADING", "Methoden", "Bei News handeln",
+           "An: Nach wichtigen Veröffentlichungen (z. B. US-Inflation) dürfen die beiden News-Methoden im "
+           "Sperrfenster handeln – alle anderen pausieren. Vor dem Termin handelt nie jemand. "
+           "Aus: wie bisher nur Pause bei News.",
+           "bool", _env_bool("NEWS_TRADING", True),
+           enabled_if={"STRATEGY_MODE": "adaptive", "NEWS_ENABLED": True}),
+    _field("METHOD_NEWS_MOMENTUM", "Methoden", "News-Momentum",
+           "2–20 Minuten nach wichtigen US-Daten: Einstieg, wenn der Kurs die Spanne der ersten 2 Minuten in "
+           "Richtung der Überraschung mit Schwung verlässt. Weiter Stop-Loss, halber Einsatz.",
+           "bool", _env_bool("METHOD_NEWS_MOMENTUM", True),
+           enabled_if={"STRATEGY_MODE": "adaptive", "NEWS_TRADING": True}),
+    _field("METHOD_NEWS_FADE", "Methoden", "News-Fade (Überreaktion)",
+           "Schießt der Kurs kurz nach einer wichtigen Meldung übertrieben weit und verliert dann den Schwung, "
+           "handelt der Bot einen Teil zurück. Nie gegen eine deutliche News-Tendenz, halber Einsatz.",
+           "bool", _env_bool("METHOD_NEWS_FADE", True),
+           enabled_if={"STRATEGY_MODE": "adaptive", "NEWS_TRADING": True}),
 
     # --- Risiko & Geld ------------------------------------------------------------
     _field("lot_mode", "Risiko & Geld", "Positionsgröße",
@@ -244,8 +286,22 @@ SCHEMA: List[Dict[str, Any]] = [
            "So viel Prozent deines Eigenkapitals kostet ein Stop-Loss höchstens (inkl. Spread). Passt "
            "selbst die kleinste Lot-Größe nicht in dieses Budget, lässt der Bot den Trade aus – er rundet nie "
            "auf. Bei News-Vorsicht wird das Risiko halbiert.",
-           "number", _env_float("RISK_PER_TRADE_PCT", 1.0), min=0.1, max=5, step=0.1, unit="%",
+           "number", _env_float("RISK_PER_TRADE_PCT", 1.0), min=0.1, max=100, step=0.1, unit="%",
            show_if={"key": "lot_mode", "value": "risk"}, hidden=True),   # wird je Sitzung im Dashboard gewählt
+    _field("AUTO_RISK", "Risiko & Geld", "Auto-Einsatz",
+           "Bot darf Einsatz bei nachgewiesener Stärke erhöhen: Hat eine Methode im Schattenhandel mindestens "
+           "10 Ergebnisse und ist dort klar positiv, rechnet der Bot mit dem halben Kelly-Anteil einen höheren "
+           "Einsatz aus – nie unter deinem gewählten Einsatz und nie über die Obergrenze darunter. "
+           "Die Schatten-Ergebnisse sind Vergangenheit, keine Garantie.",
+           "bool", _env_bool("AUTO_RISK", True), show_if={"key": "lot_mode", "value": "risk"}),
+    _field("AUTO_RISK_MAX_PCT", "Risiko & Geld", "Auto-Einsatz bis höchstens",
+           "Bis zu so viel Prozent des Kontos darf der Bot je Trade selbst gehen (0,1–100 %). Die Margin und die "
+           "Kapital-Untergrenze können den Einsatz zusätzlich begrenzen.",
+           "number", _env_float("AUTO_RISK_MAX_PCT", 5.0), min=0.1, max=100, step=0.5, unit="%",
+           show_if={"key": "lot_mode", "value": "risk"}, enabled_if={"key": "AUTO_RISK", "value": True},
+           warn_above=10,
+           warning="Über 10 % kann schon ein einziger Stop-Loss einen großen Teil deines Kontos kosten – "
+                   "drei Verluste in Folge können das Konto halbieren. Riskant!"),
     _field("LOT_FIXED", "Risiko & Geld", "Feste Lot-Größe",
            "Lots pro Trade (0,01 = kleinste Größe). Bei Gold bewegt 1 Lot ≈ 100 USD je 1 USD Kursbewegung.",
            "number", _LOT_FIXED_DEFAULT, min=0.01, max=100, step=0.01, unit="Lot",

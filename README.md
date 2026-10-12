@@ -12,6 +12,18 @@ Desktop-App und Text-Dashboard.
 > Vorteil**; die neue Positionsgröße hat den Verlust pro Stop-Loss aber von mehreren hundert auf
 > ca. 10–15 € begrenzt. Scalping-Ergebnisse hängen stark von Spread, Slippage und Broker-Ausführung ab.
 
+## Neu in Version 3 – mehr Methoden, Einsatz bis 100 %
+
+* **Sechs Handelsmethoden**, ausgewählt nach Ursache (Tageszeit, Nachrichtenlage, Veröffentlichung):
+  Ausbruch, Rückkehr zum Mittelwert, **Pullback im Trend**, **Asien-Range-Ausbruch** (London-Eröffnung),
+  **News-Momentum** und **News-Fade** – Details unter [Methoden](#methoden-v3). Jede Methode muss sich
+  einzeln im Schattenhandel bewähren; das Dashboard zeigt je Methode, warum sie gerade aktiv oder
+  gesperrt ist.
+* **Einsatz je Trade 0,1–100 %** (Dashboard → Steuerung, gilt für die laufende Sitzung, nach Stop wieder 1 %)
+  und **Auto-Einsatz**: Der Bot darf bei im Schattenhandel nachgewiesener Stärke selbst erhöhen – höchstens
+  bis zur Obergrenze aus Einstellungen → Risiko & Geld (Standard 5 %). Siehe
+  [Einsatz bis 100 %](#einsatz-bis-100--und-auto-einsatz).
+
 ## Neu in Version 2 – „vorsichtiger handeln“
 
 * **Sicherheits-Update beim ersten Start:** Stand die Positionsgröße auf „max“ (90 % der freien
@@ -190,6 +202,56 @@ Zwischen Signal und Order prüft `guard.py`, ob ein Trade wirklich passt. Die **
 * Manuelle Trades zählen nicht für die Limits; bei News-Stopp läuft ein manueller Trade nur nach
   Rückfrage und mit halbem Risiko.
 
+## Methoden (v3)
+
+Alle Methoden laufen durch denselben TradeGovernor (Mindest-Score, Chance/Risiko, Bestätigungszeit,
+Trades pro Stunde/Tag, Verlust-Bremse) und ein **eigenes Schatten-Gate** („lernt noch 3/8“).
+Einzeln an/aus: Einstellungen → **Methoden** (bzw. `METHOD_*` in der `.env`). Die Regeln sind feste,
+begründete Startwerte – **nicht** auf historische Daten optimiert.
+
+| Methode | Wann | Einstieg | SL / TP |
+|---|---|---|---|
+| Ausbruch (Breakout) | Tag, mit dem M15-Trend | Kurs bricht mit Schwung aus der Spanne der letzten 30 s | 1–1,3 ATR / 1,5–1,8 ATR |
+| Rückkehr (Reversion) | ruhige Phasen, nie gegen klaren M15-Trend | starke Dehnung (Bollinger-Z ≥ 2) und sichtbare Umkehr | Profil-SL / Richtung Mittelwert |
+| Pullback | M5- **und** M15-Trend gleich | Rücksetzer bis in die Zone EMA20(M5) ± 0,3 ATR(M5), dann Drehung (imb_fast, mom_z) | hinter dem Rücksetzer-Extrem (≥ 1 ATR) / ≥ MIN_RR × SL |
+| Asien-Range-Ausbruch | 07–10 Uhr London | Schlusskurs über/unter der Spanne 00–07 Uhr London (+0,1 ATR), bestätigt durch 2 Schlusskurse oder Retest; max. 1 Trade je Tag und Richtung | Range-Mitte / 1–1,5 × Range-Höhe |
+| News-Momentum | 2–20 Min nach wichtigen US-Daten | Ausbruch aus der Spanne der ersten 2 Min **in Richtung der Überraschung** (Ist vs. Prognose aus FinancialJuice) mit mom_z ≥ 1,5 | ≥ 1,5 ATR, hinter der Spannen-Mitte / 2 × SL, halber Einsatz |
+| News-Fade | bis 15 Min nach wichtiger Meldung | Bewegung > 2,5 ATR in 3 Min, dann Erschöpfung → Gegenposition; nie gegen News-Tendenz ≥ 0,6 | Extrem + 0,3 ATR / 38–50 % Rücklauf, halber Einsatz |
+
+**Ursachen-Logik:** Normalmarkt → Ausbruch/Rückkehr/Pullback/Range nach Sitzung. **News-Fenster**
+(bis 20 Min nach wichtigen US-Daten, `NEWS_TRADING=true`) → nur die News-Methoden; sie dürfen dann
+auch im News-Stopp handeln. **Vor** einem Termin handelt niemand. Schlagzeilen-/Trump-Vorsicht mit
+klarer Tendenz → nur Trades in Richtung der Tendenz, halber Einsatz. Nacht (Asien) → nur Rückkehr und
+Pullback mit halbem Einsatz. `NEWS_TRADING=false` = altes Verhalten (bei News nur Pause).
+
+Zeitbasis: MT5 liefert Kerzen- und Tickzeiten in der Server-Zeit des Brokers. Der Bot schätzt den
+Versatz zur echten UTC-Zeit aus jedem neuen Tick (auf 15 Min gerundet) und rechnet Asien-Range und
+News-Fenster in UTC/London-Zeit – wie die Sitzungen. Ehrlich: Die News-Methoden lassen sich nicht
+zurücktesten (keine Nachrichten-Historie) und brauchen im Schattenhandel Wochen, bis sie genug
+Ergebnisse für den Live-Handel haben. Der Asien-Range-Ausbruch braucht bei breiten Gold-Ranges
+(30–70 USD) einen großen Stop – bei 1 % Einsatz und kleinem Konto passt dann oft nicht einmal das
+Mindest-Lot (der Bot lässt den Trade dann aus).
+
+## Einsatz bis 100 % und Auto-Einsatz
+
+* **Einsatz je Trade** = so viel Prozent des Eigenkapitals darf ein Stop-Loss kosten (inkl. Spread).
+  Wählbar 0,1–100 % je Sitzung im Dashboard (`POST /api/bot/start {"risk_pct": …}` bzw.
+  `/api/bot/risk {"pct": …}`), in der `.env` `RISK_PER_TRADE_PCT`. Nach Stop automatisch wieder 1 %.
+* **Auto-Einsatz** (`AUTO_RISK=true`, Obergrenze `AUTO_RISK_MAX_PCT`, Standard 5 %): Hat eine Methode
+  im Schatten-Gate mindestens max(SHADOW_MIN_SAMPLES, 10) Ergebnisse und besteht es, rechnet der Bot
+  **halbes Kelly** aus den letzten 30 Ergebnissen: p = Trefferquote (Laplace-geglättet), b = Ø Gewinn-R ÷
+  Ø Verlust-R, f\* = p − (1 − p)/b, Einsatz = f\*/2 (Beispiel p = 0,6, b = 1,5 → 16,7 %), skaliert mit
+  der Signalstärke (voll ab Mindest-Score + 0,2). Nie unter deinem Einsatz, nie über
+  max(deinem Einsatz, Obergrenze). Ohne Nachweis bleibt es bei deinem Einsatz. Grund steht im Log und im
+  Schutz-Panel, z. B. „Einsatz 3,2 % (Kelly ½ aus 18 Schatten-Trades, 61 % Treffer)“.
+* Danach wirken News-Vorsicht (× 0,5) und der Methoden-Faktor (News-Methoden, Nacht: × 0,5), dann wie
+  bisher Margin-Deckel (`MARGIN_USAGE`), Kapital-Untergrenze (`EQUITY_STOP`) und Mindest-Lot (nie
+  aufrunden). Das Schutz-Panel zeigt, wenn die Margin den Einsatz begrenzt („Bei Hebel 1:100 begrenzt
+  die Margin den Einsatz auf ca. 6 %“).
+* ⚠️ **Ehrlich:** Über 10 % kann ein einziger Stop-Loss einen großen Teil des Kontos kosten; bei 50 %
+  reichen zwei Verluste. Schatten-Ergebnisse sind Vergangenheit – „Sicherheit“ heißt hier nur
+  „hat zuletzt im Schattenhandel funktioniert“, nie Garantie.
+
 ## News
 
 `news.py` fragt drei **inoffizielle** Quellen ab (Ausfälle legen den Bot nie lahm; die letzten
@@ -218,9 +280,18 @@ Daten bleiben in `logs/news_cache.json`):
 .venv/bin/python backtest.py --data gc_1m.json --compare --trades
 ```
 
-Vergleicht die alten Einstellungen (max. Margin) mit den neuen Vorsichtsstufen auf echten Kursen –
-mit denselben Modellen und demselben Governor wie live. Grenzen: Futures- statt Broker-Kurs,
-künstliche Ticks, fester Spread, News sind nicht rücktestbar, sehr kleine Stichprobe.
+Vergleicht die alten Einstellungen (max. Margin) mit den Vorsichtsstufen von v2 (nur Ausbruch/Rückkehr)
+und v3 (alle Methoden, Auto-Einsatz) sowie Pullback und Asien-Range-Ausbruch einzeln – mit denselben
+Modellen und demselben Governor wie live. Grenzen: Futures- statt Broker-Kurs, künstliche Ticks, fester
+Spread, News und die News-Methoden sind nicht rücktestbar, sehr kleine Stichprobe.
+
+Ergebnis auf 5 Tagen Gold-Minutenkerzen (05.–09.10.2026, 1.500 € Start), ehrlich: **keine Methode zeigt
+einen Vorteil.** v3 „normal“ (31 Trades, Ø −0,43 R, Endstand 1.383 €) liegt praktisch gleichauf mit v2
+„normal“ (29 Trades, 1.366 €); Pullback allein verliert (18 Trades, 28 % Treffer, Ø −0,63 R). Der
+Asien-Range-Ausbruch hatte nur 2 bestätigte Setups – bei Ranges von 37–73 USD passte bei 1 % Einsatz nicht
+einmal das Mindest-Lot. „Vorsichtig“ und „sehr vorsichtig“ handeln gar nicht, weil kein Modell im
+Schattenhandel positiv war; der Auto-Einsatz hat folgerichtig nie erhöht. Der Schutz wirkt (Verlust
+≈ 8 % statt Totalverlust wie mit „max“), eine Gewinnstrategie ist das nicht.
 
 ## Dateien
 

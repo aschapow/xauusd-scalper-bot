@@ -25,6 +25,18 @@ v2 (vorsichtiger handeln):
     Risiko + strengere Signale + nicht gegen die News-Tendenz, vor wichtigen
     Terminen Bot-Positionen schließen (einmal je Termin).
 
+v3 (mehr Methoden, Einsatz bis 100 %):
+  * Sechs Methoden (signals.py): Breakout, Reversion, Pullback, Range-Ausbruch,
+    News-Momentum, News-Fade - ausgewählt nach Ursache (Sitzung, News-Lage,
+    Veröffentlichung). Jede läuft durch den TradeGovernor und ihr eigenes Schatten-Gate.
+  * Kontext je Tick: governor.context(...) (Trend, M5-EMA, Kurs-Gedächtnis BarTape,
+    News inkl. release). Der Versatz Server-Zeit -> UTC wird aus jedem neuen Tick
+    geschätzt (Tick-Zeit minus Rechner-Uhr, auf 15 Min gerundet), damit Asien-Range
+    und News-Zeitfenster in echter UTC/London-Zeit rechnen - wie regime.py.
+  * Einsatz je Trade: Sitzungs-Einsatz (0,1-100 %) bzw. Auto-Einsatz (halbes Kelly aus
+    dem Schattenhandel, guard.auto_risk_pct) x News-Faktor x Methoden-Faktor; danach wie
+    bisher Margin-Deckel, Kapital-Untergrenze und Mindest-Lot (nie aufrunden).
+
 Jede Order ist eine Bracket-Order (SL + TP im selben Request).
 """
 
@@ -40,12 +52,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
 
-from guard import Decision, TradeGovernor, floor_volume, risk_lot
+from guard import Decision, TradeGovernor, de_pct, floor_volume, risk_lot
 from indicators import FeatureEngine
 from logger import fmt_ms, fmt_money, get_logger
 from mt5_bridge import C, BridgeError, MT5Bridge
 from regime import PROFILES, Profile, current_profile
-from signals import AdaptiveModel, Plan
+from signals import MODEL_LABELS, AdaptiveModel, Plan, methods_from_cfg
 
 LOGS_DIR = Path(__file__).resolve().parent / "logs"
 HISTORY_BARS = 1500          # M1-Kerzen beim Start (Trendfilter M15 braucht ~15 h Historie)
@@ -429,7 +441,9 @@ class ScalpingEngine:
             n = self.features.seed(rates)
             self._refresh_profile(force=True)
             prof = self.state.profile
-            log.info("Strategie: [bold]ADAPTIV[/bold] (Breakout/Momentum + Mean-Reversion) | Lot %s", lot_txt)
+            methods = [m for m in MODEL_LABELS if m in methods_from_cfg(self.cfg)]
+            log.info("Strategie: [bold]ADAPTIV[/bold] (%d Methoden: %s) | Lot %s", len(methods),
+                     ", ".join(methods) or "keine", lot_txt)
             log.info("M1-Historie: %d Kerzen geladen | ATR(14) %s | Sitzung: [bold]%s[/bold]",
                      n, f"{self.features.bars.atr:.2f}" if self.features.bars.atr else "-", prof.label)
             log.info("Risiko adaptiv: SL %.1f×ATR, TP %.1f×ATR, Einstand ab %.1fR, Trailing ab %.1fR, "
@@ -629,6 +643,8 @@ class ScalpingEngine:
     def _on_tick_adaptive(self, tick: Any, t_recv_ns: int, now: Optional[float] = None) -> None:
         assert self.features is not None and self.model is not None
         now = time.time() if now is None else now
+        # Server-Zeit -> UTC (frischer Tick): für Asien-Range und News-Zeitfenster
+        self.features.tape.set_offset_from(tick.time_msc / 1000.0, now)
         f = self.features.update(tick.time_msc, tick.bid, tick.ask)
         self.state.features = f
         self._refresh_profile()
@@ -636,7 +652,10 @@ class ScalpingEngine:
             self._manage_positions(tick)
 
         prof = self.state.profile
-        plan = self.model.evaluate(f, prof)
+        news = self._news_now(now)
+        ctx = self.governor.context(now, news, self.features.tape, self.cfg)
+        plan = self.model.evaluate(f, prof, ctx)
+        self.governor.method_status = self.model.status
         self.state.scores = self.model.last
         if not f.ready:
             self.governor.clear_candidate()
@@ -664,18 +683,23 @@ class ScalpingEngine:
         if reason:
             self._note_block(reason, plan)
             return
-        self._set_decision(decision.reason, now)
         risk_mult = decision.risk_mult
+        pct, note = self.governor.auto_risk(plan.model, float(self.cfg.risk_per_trade_pct), plan.weighted,
+                                            decision.min_score, self.cfg)
+        plan.details["risk_pct"] = pct
+        plan.details["risk_note"] = note
+        self._set_decision(f"{decision.reason} – {note}", now)
 
         self.state.signals += 1
         self._order_in_flight = True
         t_signal = time.perf_counter_ns()
         d = plan.details
         log.info("[%s]⚡ %s %s[/%s] Score %.2f | %s | ATR %.2f ER %.2f MomZ %+.1f Flow %+.2f BBz %+.1f | "
-                 "SL %.2f TP %.2f | Spread %.0f%% vom Ziel | Signal nach %s",
+                 "SL %.2f TP %.2f | Spread %.0f%% vom Ziel | %s%s | Signal nach %s",
                  plan.side.lower(), plan.side, plan.model, plan.side.lower(), plan.score, prof.label,
                  d.get("atr", 0), d.get("er", 0), d.get("mom_z", 0), d.get("imb", 0), d.get("bb_z", 0),
-                 plan.sl_dist, plan.tp_dist, 100 * d.get("cost", 0), fmt_ms((t_signal - t_recv_ns) / 1e6))
+                 plan.sl_dist, plan.tp_dist, 100 * d.get("cost", 0), note,
+                 f" × Faktor {de_pct(risk_mult)}" if risk_mult < 1 else "", fmt_ms((t_signal - t_recv_ns) / 1e6))
         self._spawn(self._execute(plan, tick, t_recv_ns, risk_mult=risk_mult))
 
     def _note_block(self, reason: str, plan: Plan) -> None:
@@ -794,8 +818,17 @@ class ScalpingEngine:
             log.info("🛡 Vorsicht: [bold]%s[/bold] (klassischer Modus: nur Trade-Limits, Verlustserie, News) | "
                      "max %d Trade(s)/Std, %d/Tag | %s", p.label, p.max_trades_per_hour, p.max_trades_per_day, brakes)
         if self.adaptive and p.shadow_quality:
+            enabled = methods_from_cfg(self.cfg)
             log.info("🛡 Qualitätskontrolle (Schattenhandel): %s",
-                     " | ".join(f"{q['model']} {q['status']}" for q in self.governor.quality()))
+                     " | ".join(f"{q['model']} {q['status']}" for q in self.governor.quality()
+                                if q["model"] in enabled))
+        if self.adaptive:
+            log.info("🛡 News-Methoden: %s | Auto-Einsatz: %s",
+                     "handeln im Fenster nach wichtigen Daten" if getattr(self.cfg, "news_trading", True)
+                     else "aus (bei News nur Pause)",
+                     f"an, bis {de_pct(float(getattr(self.cfg, 'auto_risk_max_pct', 5.0)))} % bei nachgewiesener "
+                     f"Stärke" if getattr(self.cfg, "auto_risk", True) and getattr(self.cfg, "lot_mode", "") == "risk"
+                     else "aus")
         trend = self.governor.trend.states()
         log.info("🛡 Trend aus %d M1-Kerzen: M5 %s | M15 %s", n_trend, trend.get("m5") or "unbekannt",
                  trend.get("m15") or "unbekannt")
@@ -862,7 +895,7 @@ class ScalpingEngine:
             self._open_meta[outcome.ticket] = self._entry_meta(plan, outcome)
             self._cooldown_until = time.monotonic() + self.cfg.cooldown_sec
             try:
-                self.governor.on_trade_opened(time.time(), manual=plan.model == "Manuell")
+                self.governor.on_trade_opened(time.time(), manual=plan.model == "Manuell", plan=plan)
             except Exception as exc:  # pragma: no cover - defensiv
                 log.debug("Governor on_trade_opened: %r", exc)
             if self.adaptive and self.features is not None:
@@ -901,10 +934,14 @@ class ScalpingEngine:
             acc = self.state.account
             if acc is None:
                 return 0.0, "Kontodaten fehlen noch"
-            vol = risk_lot(float(acc.equity), self.cfg.risk_per_trade_pct, risk_mult, plan.sl_dist, spread,
+            try:
+                pct = float((plan.details or {}).get("risk_pct") or self.cfg.risk_per_trade_pct)
+            except (TypeError, ValueError):
+                pct = float(self.cfg.risk_per_trade_pct)
+            vol = risk_lot(float(acc.equity), pct, risk_mult, plan.sl_dist, spread,
                            self.state.value_per_unit, spec.volume_min, spec.volume_step, spec.volume_max)
             if vol <= 0:
-                budget = float(acc.equity) * self.cfg.risk_per_trade_pct / 100 * risk_mult
+                budget = float(acc.equity) * pct / 100 * risk_mult
                 return 0.0, (f"Risiko-Budget zu klein für Mindest-Lot ({budget:.2f} {getattr(acc, 'currency', '')} "
                              f"reichen nicht für {spec.volume_min:g} Lot bei SL {plan.sl_dist:.2f})")
             cap = self.state.margin_cap
@@ -987,9 +1024,60 @@ class ScalpingEngine:
             "strategy": "adaptive" if self.adaptive else "breakout",
             "last_decision": self.state.last_decision or snap.get("last_decision", ""),
         })
+        cap_pct, cap_note = self.risk_cap()
+        auto_on = bool(getattr(self.cfg, "auto_risk", True)) and snap["lot_mode"] == "risk"
+        base = snap["risk_pct"]
+        snap["auto_risk"] = {
+            "enabled": auto_on,
+            "max_pct": float(getattr(self.cfg, "auto_risk_max_pct", 5.0) or 5.0),
+            "last_pct": (round(self.governor.last_risk_pct, 2) if self.governor.last_risk_pct is not None
+                         else base),
+            "last_reason": self.governor.last_risk_reason or (
+                f"Noch kein Bot-Trade in dieser Sitzung – Grund-Einsatz {de_pct(base)} %"
+                + ("; Auto-Einsatz erhöht erst nach nachgewiesener Stärke im Schattenhandel" if auto_on else "")),
+        }
+        snap["risk_cap_pct"] = cap_pct
+        snap["risk_cap_note"] = cap_note
         if not self.adaptive:
             snap["quality"] = []
+            snap["methods"] = []
         return snap
+
+    def risk_cap(self) -> tuple[Optional[float], str]:
+        """Grob geschätzter maximal möglicher Einsatz je Trade in % (freie Margin x MARGIN_USAGE bei einem
+        typischen SL von 1,2 ATR, bzw. Kapital-Untergrenze) + deutscher Hinweis, falls er unter dem
+        gewünschten Einsatz (Sitzung bzw. Auto-Obergrenze) liegt."""
+        acc = self.state.account
+        spec = self.bridge.spec
+        mode = getattr(self.cfg, "lot_mode", "max" if self.cfg.lot_max else "fixed")
+        if acc is None or spec is None or mode != "risk":
+            return None, ""
+        equity = float(acc.equity)
+        if equity <= 0:
+            return None, ""
+        atr = self.features.bars.atr if self.adaptive and self.features is not None else None
+        sl = 1.2 * atr if atr else self.sl_dist
+        tick = self.state.last_tick
+        spread = max(tick.ask - tick.bid, 0.0) if tick is not None else 0.0
+        per_lot = (sl + spread) * self.state.value_per_unit
+        cap_lot = float(self.state.margin_cap or 0.0)
+        if per_lot <= 0 or cap_lot <= 0:
+            return None, ""
+        margin_pct = cap_lot * per_lot / equity * 100.0
+        floor_pct = max(0.0, (equity - float(self.cfg.equity_stop)) * 0.95 / equity * 100.0)
+        cap = min(margin_pct, floor_pct, 100.0)
+        wanted = float(self.cfg.risk_per_trade_pct)
+        if getattr(self.cfg, "auto_risk", True):
+            wanted = max(wanted, float(getattr(self.cfg, "auto_risk_max_pct", 0.0) or 0.0))
+        note = ""
+        if cap < wanted - 1e-9:
+            if margin_pct <= floor_pct:
+                lev = getattr(acc, "leverage", None)
+                note = (f"{'Bei Hebel 1:' + str(lev) + ' b' if lev else 'B'}egrenzt die Margin den Einsatz auf "
+                        f"ca. {de_pct(cap)} % (bei typischem Stop-Loss)")
+            else:
+                note = f"Die Kapital-Untergrenze begrenzt den Einsatz auf ca. {de_pct(cap)} %"
+        return round(cap, 2), note
 
     # --- Kapitalschutz ("bei 0 ist Schluss") -----------------------------------------
     def _capital_capped_volume(self, loss_dist: float, volume: Optional[float] = None) -> float:
@@ -1044,12 +1132,14 @@ class ScalpingEngine:
         if self.adaptive:
             prof = self.state.profile
             atr = self.state.features.atr if self.state.features else r
+            det = plan.details or {}
+            ts_min = float(det.get("time_stop_min") or prof.time_stop_min)
             meta.update(
                 be_at=prof.be_r * r if self.cfg.breakeven_enabled else None,
                 trail_start=prof.trail_start_r * r if self.cfg.trailing_enabled else None,
-                trail_dist=prof.trail_atr * atr,
+                trail_dist=max(prof.trail_atr * atr, float(det.get("trail_min_r") or 0.0) * r),
                 step=max(0.05 * atr, 2 * (self.bridge.spec.point if self.bridge.spec else 0.01)),
-                time_stop=prof.time_stop_min * 60 if self.cfg.time_stop_enabled else None,
+                time_stop=ts_min * 60 if self.cfg.time_stop_enabled else None,
             )
         elif self.cfg.trailing_enabled:
             meta.update(trail_start=self.cfg.trailing_start, trail_dist=self.cfg.trailing_distance,

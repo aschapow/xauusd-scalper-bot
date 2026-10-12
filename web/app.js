@@ -258,6 +258,12 @@
   var CAUTION = { normal: 'Normal', vorsichtig: 'Vorsichtig', sehr_vorsichtig: 'Sehr vorsichtig' };
   var LEVELS = { NORMAL: ['Normal', 'lv-normal'], VORSICHT: ['Vorsicht', 'lv-vorsicht'], STOPP: ['Stopp', 'lv-stopp'] };
   var HIDDEN_FIELDS = ['crt_effects'];
+  /* Kurzbeschreibung unter der Gruppen-Überschrift in den Einstellungen */
+  var GROUP_SUB = {
+    'Methoden': 'Welche Handelsmethoden der Bot verwenden darf. Jede Methode handelt erst live, wenn sie sich im Schattenhandel (ohne Geld) bewährt hat – welche gerade aktiv ist, zeigt das Feld „Methoden“ im Dashboard.'
+  };
+  /* Prozent-Einstellungen, bei denen ab einem Wert ein Warnhinweis erscheint (Schema kann warn_above selbst setzen) */
+  var WARN_ABOVE = { RISK_PER_TRADE_PCT: 10, AUTO_RISK_MAX_PCT: 10 };
   /* Standardwerte je Vorsichtsstufe (Spezifikation): [Trades/Std., Trades/Tag, Verluste bis Pause] – nur Anzeige ohne laufenden Bot */
   var CAUTION_DEFAULTS = { normal: [4, 15, 3], vorsichtig: [2, 8, 2], sehr_vorsichtig: [1, 4, 2] };
   /* Werte, die „Auto (Stufe)“ je Vorsichtsstufe bedeutet [normal, vorsichtig, sehr_vorsichtig] – nur als Anzeige-Hilfe */
@@ -934,7 +940,7 @@
   }
 
   function buildSetup(schema, settings) {
-    var fields = schema.filter(function (f) { return f && f.key && HIDDEN_FIELDS.indexOf(f.key) < 0; }).map(function (f) {
+    var fields = schema.filter(function (f) { return f && f.key && f.hidden !== true && HIDDEN_FIELDS.indexOf(f.key) < 0; }).map(function (f) {
       var n = Object.assign({}, f);
       n.type = ['bool', 'number', 'select', 'multi', 'text', 'password'].indexOf(f.type) >= 0 ? f.type : 'text';
       n.group = f.group || 'Allgemein';
@@ -972,6 +978,7 @@
       navBtns.push(b);
       var sec = mk('section', 'sgroup');
       sec.appendChild(mk('h3', '', esc(g)));
+      if (GROUP_SUB[g]) sec.appendChild(mk('div', 'g-sub', esc(GROUP_SUB[g])));
       byGroup[g].forEach(function (f) { sec.appendChild(fieldRow(f)); });
       sec.hidden = gi !== 0;
       list.appendChild(sec);
@@ -1033,7 +1040,16 @@
       else buildText(f, c, item);
       if (f.help) row.appendChild(mk('div', 'sf-help', esc(f.help)));
       if (f.key === 'autostart_login') row.appendChild(mk('div', 'sf-help', 'Startet den Bot-Server unsichtbar bei jeder Anmeldung am Mac – die Oberfläche öffnest du dann über das Symbol auf dem Schreibtisch.'));
+      var wa = f.type === 'number' ? toNum(f.warn_above) : null;
+      if (wa === null && f.type === 'number' && Object.prototype.hasOwnProperty.call(WARN_ABOVE, f.key)) wa = WARN_ABOVE[f.key];
       if (f.key === 'lid_mode') row.appendChild(lidWarning(f));
+      else if (wa !== null) {
+        /* Warnung nur oberhalb der Schwelle (z. B. Einsatz > 10 %) */
+        item.warnAt = wa;
+        item.warnEl = mk('div', 'sf-warn down');
+        item.warnEl.hidden = true;
+        row.appendChild(item.warnEl);
+      }
       else if (f.warning) row.appendChild(mk('div', 'sf-warn' + (/riskant|gefähr|verlust/i.test(f.warning) ? ' down' : ''), esc(f.warning)));
       row.appendChild(err);
       return row;
@@ -1288,8 +1304,23 @@
       };
     }
 
+    function updWarn(item) {
+      if (!item.warnEl) return;
+      var f = item.f, v = val[f.key], mul = isPercent(f) ? 100 : 1;
+      var pv = isNum(v) ? v * mul : null;
+      var on = pv !== null && pv > item.warnAt + 1e-9 && !item.disabled && !item.badInput;
+      if (on) {
+        var amt = /%/.test(str(f.unit)) || isPercent(f) ? moneyAt(pv) : null;
+        var html = f.warning ? esc(f.warning)
+          : '<b>Sehr riskant:</b> Über ' + esc(pctTxt(item.warnAt)) + ' je Trade können schon wenige Verluste in Folge einen großen Teil des Kontos kosten.';
+        if (amt) html += ' Bei ' + esc(pctTxt(pv)) + ' kostet ein einziger Stop-Loss bis zu <b>' + esc(amt) + '</b>.';
+        if (item.warnEl._html !== html) { item.warnEl.innerHTML = html; item.warnEl._html = html; }
+      }
+      if (item.warnEl.hidden === on) item.warnEl.hidden = !on;
+    }
     function validateField(key) {
       var item = ctl[key];
+      try { updWarn(item); } catch (err) { /* Hinweis darf nie stören */ }
       var e = item.validate ? item.validate() : '';
       item.err.textContent = e;
       item.err.hidden = !e;
@@ -1392,6 +1423,24 @@
         modal.close(false);
         toast('Einstellungen', 'Keine Änderungen.', '', 2500);
         return;
+      }
+      /* Hoher Einsatz (> 10 %) → gleiche Rückfrage wie in der Steuerung */
+      var riskKeys = [['RISK_PER_TRADE_PCT', 'Einsatz je Trade (Standard)', null],
+        ['AUTO_RISK_MAX_PCT', 'Obergrenze für den Auto-Einsatz', 'Darf der Bot den Einsatz selbst bis auf ' ]];
+      for (var ri = 0; ri < riskKeys.length; ri++) {
+        var rk = riskKeys[ri][0];
+        if (!patch.env || !Object.prototype.hasOwnProperty.call(patch.env, rk) || !ctl[rk]) continue;
+        var rf = ctl[rk].f, rmul = isPercent(rf) ? 100 : 1;
+        var nv = toNum(patch.env[rk]), ov = toNum(orig[rk]);
+        if (nv === null || nv * rmul <= RISK_WARN || (ov !== null && nv <= ov)) continue;
+        if (rk === 'AUTO_RISK_MAX_PCT' && Object.prototype.hasOwnProperty.call(val, 'AUTO_RISK') && !val.AUTO_RISK) continue;
+        var pv0 = nv * rmul;
+        var okR = await confirmRisk(pv0, {
+          title: 'Hoher Einsatz',
+          lead: riskKeys[ri][2] ? esc(riskKeys[ri][2]) + esc(pctTxt(pv0)) + ' erhöhen dürfen?' : esc(riskKeys[ri][1]) + ' auf ' + esc(pctTxt(pv0)) + ' setzen?',
+          okLabel: 'Ja, ' + pctTxt(pv0)
+        });
+        if (!okR) return;
       }
       if (patch.app && patch.app.lid_mode === true) {
         var ok = await confirmBox({
@@ -1594,44 +1643,222 @@
     } else show('a-goal', false);
   }
 
-  // --- Einsatz je Trade (gilt für die Bot-Sitzung, nach Stop wieder 1 %) ---------------
+  /* ───── Einsatz je Trade (gilt für die Bot-Sitzung, nach Stop wieder 1 %) ─────
+     Presets 0,5–10 % oder eigener Wert bis 100 %. Ab > 10 % Rückfrage, ab 50 % zusätzlich „Ja“ eintippen.
+     Läuft der Bot → sofort POST /api/bot/risk; sonst gilt die Wahl beim nächsten Start (risk_pct). */
+  var RISK_MIN = 0.1, RISK_MAX = 100, RISK_WARN = 10, RISK_TYPE = 50, RISK_DEFAULT = 1;
+  function pctNum(v) {
+    return new Intl.NumberFormat('de-DE', { maximumFractionDigits: 2, useGrouping: false }).format(v);
+  }
+  function pctTxt(v) { return pctNum(v) + ' %'; }
+  var lastEquity = null;
+  function equityNow() {
+    var a = snap().account;
+    var e = a ? toNum(a.equity) : null;
+    if (e === null && a) e = toNum(a.balance);
+    if (e !== null && e > 0) lastEquity = e;
+    return lastEquity;
+  }
+  function moneyAt(pct) {
+    var eq = equityNow();
+    return eq !== null && isNum(pct) ? fmt(eq * pct / 100, 2) + (curSfx() || ' €') : null;
+  }
+  /* Auto-Einsatz: aus dem Schutz-Block, sonst aus den Einstellungen (Bot gestoppt) */
+  function autoRiskInfo() {
+    var g = objOrNull(snap().guard), ar = g ? objOrNull(g.auto_risk) : null;
+    if (ar) return { enabled: ar.enabled !== false && ar.enabled !== 0, max: toNum(ar.max_pct), last: toNum(ar.last_pct), reason: str(ar.last_reason), live: true };
+    var e = env();
+    if (!Object.prototype.hasOwnProperty.call(e, 'AUTO_RISK') && !Object.prototype.hasOwnProperty.call(e, 'AUTO_RISK_MAX_PCT')) return null;
+    return { enabled: e.AUTO_RISK === undefined ? true : toBool(e.AUTO_RISK), max: toNum(e.AUTO_RISK_MAX_PCT), last: null, reason: '', live: false };
+  }
+  /* Was nach n Verlusten in Folge vom Kapital übrig bliebe – ehrliche Einordnung für die Rückfrage */
+  function streakText(v) {
+    if (v >= 99.995) return 'Schon <b>ein einziger Verlust</b> kann das gesamte Kapital kosten.';
+    var left = Math.pow(1 - v / 100, 3) * 100;
+    return 'Nach 3 Verlusten in Folge blieben nur noch ca. <b>' + esc(fmt(left, left < 10 ? 1 : 0)) + ' %</b> deines Kapitals übrig.';
+  }
+  /* Rückfrage für hohen Einsatz → Promise<boolean>. o: {what, title, okLabel, lead} */
+  function confirmRisk(v, o) {
+    o = o || {};
+    if (!(v > RISK_WARN)) return Promise.resolve(true);
+    var g = objOrNull(snap().guard), cap = g ? str(g.risk_cap_note).trim() : '';
+    var amt = moneyAt(v);
+    var html = '<p><b>' + (o.lead || esc(o.what || 'Einsatz je Trade') + ' auf ' + esc(pctTxt(v)) + ' setzen?') + '</b></p>' +
+      '<p>Ein einziger Stop-Loss kann bis zu <b>' + (amt ? esc(amt) : esc(pctTxt(v)) + ' deines Kapitals') + '</b> kosten' +
+      (amt ? ' (' + esc(pctTxt(v)) + ' deines Kapitals)' : '') + '.</p>' +
+      '<p class="dim">' + streakText(v) + ' Gewinne sind nie garantiert – auch eine gute Trefferquote schützt nicht vor Verlustserien.</p>' +
+      (cap ? '<div class="callout">' + esc(cap.replace(/\.\s*$/, '')) + '.</div>' : '');
+    var title = o.title || 'Hoher Einsatz';
+    var okLabel = o.okLabel || 'Ja, ' + pctTxt(v) + ' setzen';
+    if (v < RISK_TYPE) {
+      return confirmBox({ title: title, icon: 'alert', kind: 'warn', html: html, okLabel: okLabel, okCls: 'danger', focusCancel: true });
+    }
+    return new Promise(function (resolve) {
+      var done = false;
+      function fin(r) { if (!done) { done = true; resolve(!!r); } }
+      var body = mk('div', 'confirm-head', '<div class="confirm-icon">' + icon('alert') + '</div><div class="confirm-text">' + html +
+        '<label class="type-ok"><span>Sehr hoher Einsatz – zur Bestätigung <b>Ja</b> eintippen:</span>' +
+        '<input type="text" class="inp" autocomplete="off" spellcheck="false" maxlength="8" data-autofocus aria-label="Zur Bestätigung Ja eintippen"></label></div>');
+      var inp = body.querySelector('input');
+      function ok() { return /^ja$/i.test(inp.value.trim()); }
+      var okAct = { label: okLabel, cls: 'danger', onClick: function (m) { if (ok()) m.close(true); } };
+      var api = openModal({
+        name: 'confirm', cls: 'confirm danger', title: title, body: body,
+        actions: [{ label: 'Abbrechen', value: false }, okAct],
+        onClose: fin
+      });
+      function upd() { okAct.el.disabled = !ok(); }
+      inp.addEventListener('input', upd);
+      inp.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') { e.preventDefault(); if (ok()) api.close(true); }
+      });
+      upd();
+    });
+  }
+
   var riskPick = (function () {
-    var pending = null, sending = false;
-    function current() {
-      var v = Number(snap().session_risk_pct);
-      return pending !== null ? pending : (isFinite(v) && v > 0 ? v : 1);
+    var pending = null, sending = false, lastSt = null, errTimer = null, skipBlur = false;
+    var box = $('risk-pick'), inp = $('risk-inp'), custom = $('risk-custom'), errEl = $('risk-err');
+    function isLive(st) { return st === 'RUNNING' || st === 'PAUSED' || st === 'STARTING' || st === 'HALTED'; }
+    function serverValue() {
+      var s = snap(), v = toNum(s.session_risk_pct);
+      if (v === null && isLive(s.status)) { var g = objOrNull(s.guard); v = g ? toNum(g.risk_pct) : null; }
+      return v !== null && v > 0 ? v : RISK_DEFAULT;
+    }
+    function current() { return pending !== null ? pending : serverValue(); }
+    function isPreset(v) {
+      return Array.prototype.some.call(box.querySelectorAll('[data-risk]'), function (b) { return Math.abs(Number(b.getAttribute('data-risk')) - v) < 1e-9; });
+    }
+    function showErr(t) {
+      setText(errEl, t);
+      show(errEl, !!t);
+      if (errTimer) clearTimeout(errTimer);
+      errTimer = t ? setTimeout(function () { show(errEl, false); }, 6000) : null;
     }
     function render() {
-      var box = document.getElementById('risk-pick');
       if (!box) return;
+      var s = snap(), st = s.status;
+      /* Nach Stop zeigt die Auswahl wieder den Server-Wert (1 %) */
+      if (lastSt !== null && isLive(lastSt) && !isLive(st) && st) pending = null;
+      lastSt = st || lastSt;
+      if (pending !== null && !sending && isLive(st) && Math.abs(serverValue() - pending) < 1e-9) pending = null;
       var v = current();
       box.querySelectorAll('[data-risk]').forEach(function (b) {
         b.classList.toggle('on', Math.abs(Number(b.getAttribute('data-risk')) - v) < 1e-9);
+        b.setAttribute('aria-pressed', b.classList.contains('on') ? 'true' : 'false');
       });
-      var acc = snap().account || {}, eq = Number(acc.equity);
-      var el = document.getElementById('risk-eur');
-      if (el) el.textContent = isFinite(eq) && eq > 0
-        ? '≈ ' + new Intl.NumberFormat('de-DE', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(eq * v / 100) + ' ' + (acc.currency || '€') + ' pro Trade'
-        : String(v).replace('.', ',') + ' % vom Kapital';
+      var preset = isPreset(v);
+      custom.classList.toggle('on', !preset);
+      if (document.activeElement !== inp) {
+        var want = preset ? '' : pctNum(v);
+        if (inp.value !== want) inp.value = want;
+        inp.classList.remove('bad');
+      }
+      box.classList.toggle('busy', sending);
+      box.classList.toggle('hot', v > RISK_WARN);
+      box.classList.toggle('extreme', v >= RISK_TYPE);
+      var amt = moneyAt(v);
+      setText('risk-eur', amt ? '≈ ' + amt + ' pro Trade' : pctTxt(v) + ' vom Kapital');
+      /* Hinweiszeile */
+      var lm = lotModeOf((objOrNull(s.guard) || {}).lot_mode || s.lot_mode || env().lot_mode);
+      var ar = autoRiskInfo();
+      var note, noteTip = 'So viel deines Kapitals kostet ein Stop-Loss höchstens. Nach „Stop“ gilt wieder 1 %.';
+      var later = pending !== null && !isLive(st) && Math.abs(pending - serverValue()) > 1e-9;
+      if (lm === 'fix' || lm === 'max') {
+        note = 'Positionsgröße steht auf <b>' + (lm === 'fix' ? 'Feste Lot-Größe' : 'Maximale Margin') + '</b> – der Einsatz wirkt erst mit „Risiko pro Trade“ (Einstellungen → Risiko &amp; Geld).';
+      } else if (ar && ar.enabled && ar.max !== null && ar.max > v + 1e-9) {
+        note = (later ? 'Gilt ab <b>Start</b>' : 'Basis') + ' · Bot darf bis <b>' + esc(pctTxt(ar.max)) + '</b> erhöhen · nach <b>Stop</b> 1 %';
+        noteTip = 'Basis-Einsatz: so viel deines Kapitals kostet ein Stop-Loss. Hat sich eine Methode im Schattenhandel nachweislich bewährt, ' +
+          'darf der Bot den Einsatz selbst bis ' + pctTxt(ar.max) + ' erhöhen (Einstellungen → Risiko & Geld). Keine Garantie. Nach „Stop“ gilt wieder 1 %.';
+      } else if (later) {
+        note = 'Gilt ab dem nächsten <b>Start</b> · nach <b>Stop</b> wieder 1 %';
+      } else {
+        note = 'So viel deines Kapitals kostet ein Stop-Loss höchstens. Nach <b>Stop</b> wieder 1 %.';
+      }
+      setHTML('risk-note', note);
+      $('risk-note').title = noteTip;
+      /* Margin-Deckel (vom Bot geschätzt) */
+      var g = objOrNull(s.guard), cap = g ? str(g.risk_cap_note).trim() : '';
+      var capEl = $('risk-cap');
+      if (cap) {
+        var capV = g ? toNum(g.risk_cap_pct) : null;
+        if (capV === null) { var m = /ca\.?\s*([\d.,]+)\s*%/i.exec(cap); capV = m ? parseInputNum(m[1]) : null; }
+        var over = capV !== null && v > capV + 1e-9;
+        setHTML(capEl, icon('info') + '<span>' + esc(cap) + (over ? ' – höhere Werte werden gekürzt.' : '') + '</span>');
+        setCls(capEl, 'risk-cap' + (over ? ' over' : ''));
+        capEl.title = 'Schätzung des Bots aus freier Margin, Margin-Einsatz und typischem Stop-Loss (1,2 ATR).';
+      }
+      show(capEl, !!cap);
+      $('risk-eur').title = (amt ? 'So viel kostet ein Stop-Loss bei ' + pctTxt(v) + ' Einsatz höchstens (aus der aktuellen Equity).' : '') +
+        (cap ? (amt ? '\n' : '') + cap : '');
     }
     async function choose(v) {
+      v = Math.round(v * 100) / 100;
+      if (!isFinite(v) || v < RISK_MIN - 1e-9 || v > RISK_MAX + 1e-9) { showErr('Bitte einen Wert von 0,1 bis 100 % eingeben.'); return false; }
+      showErr('');
+      if (sending) return false;
+      if (Math.abs(v - current()) < 1e-9) { render(); return true; }
+      if (v > RISK_WARN && !(await confirmRisk(v))) { render(); return false; }
       var st = snap().status;
-      pending = v; render();
-      if (st === 'RUNNING' || st === 'PAUSED' || st === 'STARTING' || st === 'HALTED') {
-        if (sending) return;
-        sending = true;
-        try {
-          var r = await post('/api/bot/risk', { pct: v });
-          if (r && r.message) toast('Einsatz', r.message, 'up', 3000);
-        } catch (e) { toast('Einsatz', (e && e.message) || 'Konnte nicht gesetzt werden.', 'down'); }
-        finally { sending = false; pending = null; render(); }
-      }
+      pending = v;
+      if (!isLive(st)) { render(); return true; }
+      sending = true;
+      render();
+      try {
+        var r = await post('/api/bot/risk', { pct: v });
+        if (r && r.message) toast('Einsatz', r.message, v > RISK_WARN ? 'warn' : 'up', 3500);
+        var sv = r ? toNum(r.session_risk_pct) : null;
+        if (S.snap && sv !== null) S.snap.session_risk_pct = sv;
+        if (sv === null) pending = v; else pending = null;
+      } catch (e) {
+        pending = null;
+        toast('Einsatz', (e && e.message) || 'Konnte nicht gesetzt werden.', 'down', 7000);
+        Sound.play('error');
+      } finally { sending = false; render(); }
+      return true;
     }
-    document.addEventListener('click', function (e) {
-      var b = e.target.closest ? e.target.closest('#risk-pick [data-risk]') : null;
-      if (b) choose(Number(b.getAttribute('data-risk')));
-    });
-    return { value: function () { var v = current(); pending = null; return v; }, render: render };
+    function commitInput() {
+      var raw = inp.value.trim();
+      if (raw === '') { render(); return; }
+      var n = parseInputNum(raw.replace(/%$/, '').trim());
+      if (n === null) { inp.classList.add('bad'); showErr('Bitte eine Zahl von 0,1 bis 100 eingeben (z. B. 2,5).'); return; }
+      inp.classList.remove('bad');
+      /* Feld verlassen, ohne dass „blur“ ein zweites Mal übernimmt – danach zeigt es wieder den gültigen Wert */
+      skipBlur = true;
+      try { inp.blur(); } finally { skipBlur = false; }
+      choose(n);
+    }
+    if (box) {
+      box.addEventListener('click', function (e) {
+        var b = e.target.closest ? e.target.closest('[data-risk]') : null;
+        if (b) choose(Number(b.getAttribute('data-risk')));
+      });
+      /* Beim Hineinklicken alles markieren, damit ein neuer Wert den alten ersetzt */
+      var selOnUp = false;
+      inp.addEventListener('focus', function () { selOnUp = true; try { inp.select(); } catch (e) { /* egal */ } });
+      inp.addEventListener('mouseup', function (e) { if (selOnUp) { selOnUp = false; e.preventDefault(); } });
+      inp.addEventListener('keydown', function () { selOnUp = false; });
+      inp.addEventListener('input', function () {
+        var raw = inp.value.trim().replace(/%$/, '').trim(), n = raw === '' ? null : parseInputNum(raw);
+        inp.classList.toggle('bad', raw !== '' && (n === null || n < RISK_MIN - 1e-9 || n > RISK_MAX + 1e-9));
+      });
+      inp.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') { e.preventDefault(); commitInput(); }
+        else if (e.key === 'Escape') { e.preventDefault(); showErr(''); inp.value = ''; inp.blur(); render(); }
+      });
+      inp.addEventListener('blur', function () {
+        /* Fensterwechsel ist kein „Übernehmen“ */
+        if (skipBlur || !document.hasFocus() || topModal()) return;
+        var raw = inp.value.trim(), v = current();
+        var same0 = raw === '' || (!isPreset(v) && raw === pctNum(v));
+        if (same0) { render(); return; }
+        commitInput();
+      });
+    }
+    return {
+      value: function () { return current(); },
+      render: render
+    };
   })();
 
   function renderControls() {
@@ -1687,7 +1914,43 @@
       : t === 'FLAT' ? '<span class="dim" title="Seitwärts">→</span>' : '<span class="faint" title="noch keine Daten">–</span>';
     return '<span class="trend"><span class="tf">' + tf + '</span>' + v + '</span>';
   }
+  /* Bot-Einsatz (zuletzt tatsächlich verwendet) und Obergrenze für den Auto-Einsatz */
+  function shortRiskReason(t) {
+    t = str(t).trim();
+    var m = /^Einsatz\s+[\d.,]+\s*%\s*\((.+)\)\.?$/.exec(t);
+    return m ? m[1] : t;
+  }
+  function renderAutoRows() {
+    var ar = autoRiskInfo(), botRow = $('g-bot-row'), autoRow = $('g-auto-row');
+    if (!ar) { show(botRow, false); show(autoRow, false); return; }
+    /* Obergrenze */
+    var mx = ar.max;
+    var aTxt = !ar.enabled ? '<span class="dim txt">aus</span>'
+      : mx === null ? '<span class="txt">an</span>'
+        : '<span class="txt">bis</span> <span class="' + (mx > RISK_WARN ? 'warn' : '') + '">' + esc(pctTxt(mx)) + '</span>';
+    setHTML('g-auto', aTxt);
+    autoRow.title = ar.enabled
+      ? 'Bei nachgewiesener Stärke im Schattenhandel (halbes Kelly) darf der Bot den Einsatz selbst erhöhen' + (mx !== null ? ' – höchstens bis ' + pctTxt(mx) : '') +
+        '. Beruht auf vergangenen Ergebnissen, keine Garantie. Ändern: Einstellungen → Risiko & Geld.'
+      : 'Der Bot verwendet immer den gewählten Einsatz je Trade. Einschalten: Einstellungen → Risiko & Geld.';
+    show(autoRow, true);
+    /* zuletzt verwendet (nur mit laufendem Bot) */
+    if (!ar.live) { show(botRow, false); return; }
+    var last = ar.last, why = shortRiskReason(ar.reason);
+    var amt = last !== null ? moneyAt(last) : null;
+    setHTML('g-bot', last === null ? '<span class="dim txt">—</span>'
+      : '<span class="' + (last >= RISK_TYPE ? 'down' : last > RISK_WARN ? 'warn' : '') + '">' + esc(pctTxt(last)) + '</span>' +
+        (amt ? ' <span class="dim">≈ ' + esc(amt) + '</span>' : ''));
+    if (!why) why = last === null ? 'Noch kein automatischer Trade in dieser Sitzung.' : '';
+    var wEl = $('g-bot-why');
+    setText(wEl, why);
+    wEl.title = str(ar.reason) || why;
+    show(wEl, !!why);
+    show(botRow, true);
+  }
+
   function renderGuard() {
+    try { renderAutoRows(); } catch (err) { /* Anzeige darf nie stören */ }
     var s = snap(), g = objOrNull(s.guard), e = env(), cur = curSfx();
     var lvKey = g ? str(g.caution) : str(e.CAUTION_LEVEL);
     var lvTxt = g && g.caution_label ? String(g.caution_label) : (CAUTION[lvKey] || (lvKey ? lvKey : '—'));
@@ -2004,58 +2267,152 @@
     if (n && n.note) setText('n-note', n.note);
   }
 
-  /* ───── Signal-Qualität ───── */
-  var MODELS = [['Breakout', 'bo'], ['Reversion', 'mr']];
+  /* ───── Methoden (ersetzt „Signal-Qualität“) ─────
+     Quelle: guard.methods (v3) → guard.quality (ältere Server) → bekannte Liste aus den Einstellungen (Bot gestoppt). */
+  var METHODS = [
+    { model: 'Breakout', key: 'METHOD_BREAKOUT', sc: 'bo', tip: 'Ausbruch: handelt, wenn der Kurs mit Schwung aus seiner Spanne ausbricht.' },
+    { model: 'Reversion', key: 'METHOD_REVERSION', sc: 'mr', tip: 'Rücklauf: handelt Übertreibungen zurück zur Mitte – vor allem in ruhigen Phasen.' },
+    { model: 'Pullback', key: 'METHOD_PULLBACK', sc: 'pb', tip: 'Trend mit Rücksetzer: steigt nach einem Rücksetzer in Richtung des M5/M15-Trends ein.' },
+    { model: 'Range-Ausbruch', key: 'METHOD_RANGE', sc: 'rb', tip: 'Ausbruch aus der Asien-Spanne zur London-Eröffnung (07–10 Uhr London-Zeit).' },
+    { model: 'News-Momentum', key: 'METHOD_NEWS_MOMENTUM', news: true, tip: 'Nach wichtigen Daten in Richtung der Überraschung handeln (2–20 Min nach der Veröffentlichung, halbes Risiko).' },
+    { model: 'News-Fade', key: 'METHOD_NEWS_FADE', news: true, tip: 'Überreaktionen nach Nachrichten zurückhandeln (halbes Risiko).' }
+  ];
+  function mKey(name) { return str(name).toLowerCase().replace(/[^a-z0-9äöüß]/g, ''); }
+  function methodDef(name) {
+    var k = mKey(name);
+    for (var i = 0; i < METHODS.length; i++) if (mKey(METHODS[i].model) === k) return METHODS[i];
+    return null;
+  }
+  function isNewsMethod(m, def) { return m.news === true || (def && def.news) || /news|nachricht/i.test(str(m.model)); }
+  function methodRows(g) {
+    var e = env();
+    if (g && arr(g.methods).length) return arr(g.methods).filter(function (m) { return m && m.model; });
+    if (g && arr(g.quality).length) {
+      return arr(g.quality).filter(function (m) { return m && m.model; }).map(function (q) {
+        return { model: q.model, enabled: q.enabled, n: q.n, need: q.need, winrate: q.winrate, expectancy_r: q.expectancy_r,
+          live: q.live, status: q.status, why: q.why || q.status };
+      });
+    }
+    if (g) return [];
+    /* Bot gestoppt: Liste aus den Einstellungen (nur Methoden, die dieser Server kennt) */
+    var known = METHODS.filter(function (d) { return Object.prototype.hasOwnProperty.call(e, d.key); });
+    var list = known.length ? known : METHODS.slice(0, 2);
+    var newsTrading = Object.prototype.hasOwnProperty.call(e, 'NEWS_TRADING') ? toBool(e.NEWS_TRADING) : true;
+    return list.map(function (d) {
+      var on = Object.prototype.hasOwnProperty.call(e, d.key) ? toBool(e[d.key]) : true;
+      var why = '';
+      if (!on) why = 'Aus (Einstellungen → Methoden)';
+      else if (d.news && !newsTrading) { on = false; why = 'Aus – „Nach Nachrichten handeln“ ist ausgeschaltet'; }
+      return { model: d.model, enabled: on, why: why, stopped: true };
+    });
+  }
+  var STATE_KEYS = { aus: 'off', lernt: 'learn', gesperrt: 'block', wartet: 'wait', live: 'live' };
+  function methodState(m) {
+    var n = toNum(m.n), need = toNum(m.need);
+    var why = str(m.why);
+    if (m.enabled === false) return { key: 'off', label: 'Aus' };
+    if (m.stopped) return { key: 'none', label: '' };
+    var sk = STATE_KEYS[str(m.state).toLowerCase()];
+    if (sk) {
+      if (sk === 'learn') return { key: 'learn', label: n !== null && need ? 'Lernt ' + fmt(n, 0) + '/' + fmt(need, 0) : 'Lernt' };
+      return { key: sk, label: { off: 'Aus', block: 'Gesperrt', wait: 'Wartet', live: 'Live' }[sk] };
+    }
+    if (need !== null && need > 0 && n !== null && n < need) return { key: 'learn', label: 'Lernt ' + fmt(n, 0) + '/' + fmt(need, 0) };
+    if (m.live === false) return { key: 'block', label: 'Gesperrt' };
+    if (m.active === false) {
+      return /gesperrt|sperre|stopp|blockiert|verboten|nicht erlaubt/i.test(why) ? { key: 'block', label: 'Gesperrt' } : { key: 'wait', label: 'Wartet' };
+    }
+    return { key: 'live', label: 'Live' };
+  }
+  function methodHTML(m) {
+    var def = methodDef(m.model), news = isNewsMethod(m, def);
+    var st = methodState(m);
+    var n = toNum(m.n), need = toNum(m.need), wr = toNum(m.winrate), ex = toNum(m.expectancy_r);
+    if (wr !== null && wr <= 1) wr *= 100;
+    var why = str(m.why).trim();
+    if (!why && st.key === 'learn') why = 'Sammelt Schatten-Trades ohne Geld (' + fmt(n, 0) + ' von ' + fmt(need, 0) + ').';
+    if (!why && st.key === 'block' && m.live === false) why = 'Im Schattenhandel noch zu schwach.';
+    var stats = '';
+    if (wr !== null || ex !== null) {
+      stats = '<span class="mt-st num">' + (wr === null ? '—' : esc(fmt(wr, 0)) + ' %') + '<i>·</i>' +
+        '<span class="' + (ex === null ? '' : ex > 0.0001 ? 'up' : ex < -0.0001 ? 'down' : '') + '">' + (ex === null ? '—' : esc(fmtSigned(ex, 2)) + ' R') + '</span></span>';
+    }
+    var lbl = str(m.label).trim();
+    var tip = str(m.model) + (lbl && lbl !== str(m.model) ? ' – ' + lbl : '') + (news ? ' (News-Methode)' : '') + (def ? '\n' + def.tip : '') +
+      (toNum(m.risk_factor) !== null && toNum(m.risk_factor) < 0.999 ? '\nRisiko-Faktor ×' + fmt(toNum(m.risk_factor), 1) : '') +
+      (st.label ? '\nStatus: ' + st.label : '') + (why ? '\n' + why : '') +
+      (m.status && str(m.status) !== why ? '\nQualität: ' + m.status : '') +
+      (n !== null ? '\nSchatten-Trades: ' + fmt(n, 0) + (need ? ' (nötig ' + fmt(need, 0) + ')' : '') : '') +
+      (wr !== null ? '\nTrefferquote: ' + fmt(wr, 0) + ' %' : '') + (ex !== null ? '\nØ Ergebnis: ' + fmtSigned(ex, 2) + ' R (Vielfaches des Risikos)' : '');
+    return '<div class="mt st-' + st.key + (news ? ' news' : '') + '" title="' + esc(tip) + '">' +
+      '<div class="mt-top"><span class="mt-name">' + esc(m.model) + '</span>' +
+      (news ? '<span class="mt-news" aria-label="News-Methode">' + icon('news') + '</span>' : '') +
+      '<span class="mt-sp"></span>' + stats +
+      (st.label ? '<span class="mt-badge b-' + st.key + '">' + esc(st.label) + '</span>' : '') + '</div>' +
+      (why ? '<div class="mt-why">' + esc(why) + '</div>' : '') + '</div>';
+  }
+  /* Stärkstes aktuelles Signal (nur, wo der Server Werte liefert) */
+  function bestSignal(sc, rows) {
+    var best = null;
+    function take(model, dir, v) {
+      v = toNum(v);
+      if (v !== null && v > 0.0005 && (!best || v > best.v)) best = { model: model, dir: dir, v: v };
+    }
+    rows.forEach(function (m) {
+      if (m.enabled === false) return;
+      take(m.model, 'up', m.score_long);
+      take(m.model, 'down', m.score_short);
+      var def = methodDef(m.model);
+      var dirOk = toNum(m.score_long) !== null || toNum(m.score_short) !== null;
+      if (sc && def && def.sc && (toNum(sc[def.sc + '_long']) !== null || toNum(sc[def.sc + '_short']) !== null)) {
+        take(m.model, 'up', sc[def.sc + '_long']); take(m.model, 'down', sc[def.sc + '_short']); dirOk = true;
+      }
+      if (!dirOk) take(m.model, '', m.score);   /* nur Stärke, ohne Richtung */
+    });
+    return best;
+  }
   function renderSignal() {
     var s = snap(), sc = objOrNull(s.scores), g = objOrNull(s.guard);
-    var q = g ? arr(g.quality).filter(Boolean) : [];
     var min = sc ? toNum(sc.min_score) : null;
     var classic = (g && g.strategy === 'breakout') || s.strategy === 'breakout';
-    setText('s-min', min === null ? '' : 'Mindest-Score ' + fmt(min, 2));
-    function scoreRow(dir, v) {
-      var ready = v !== null && min !== null && v >= min && v > 0;
-      return '<div class="qm-sc' + (ready ? ' ready' : '') + '" title="' + (dir === 'up' ? 'Kauf-Signal' : 'Verkauf-Signal') +
-        (v !== null ? ': ' + fmt(v, 2) : '') + (min !== null ? ' (nötig ' + fmt(min, 2) + ')' : '') + '">' +
-        '<i class="' + dir + '">' + (dir === 'up' ? '▲' : '▼') + '</i>' +
-        '<span class="sc-bar"><i class="sc-fill" style="width:' + (v === null ? 0 : clamp(v, 0, 1) * 100).toFixed(1) + '%"></i>' +
-        (min !== null ? '<i class="sc-min" style="left:' + (clamp(min, 0, 1) * 100).toFixed(1) + '%"></i>' : '') + '</span>' +
-        '<span class="sc-v">' + (v === null ? '—' : esc(fmt(v, 2))) + '</span></div>';
-    }
+    var rows = methodRows(g);
     var html;
-    if (classic && !sc && !q.length) {
-      html = '<div class="q-empty">Klassischer Modus – Qualitätskontrolle und Modell-Werte gibt es nur im adaptiven Modus.</div>';
-    } else {
-      html = MODELS.map(function (md) {
-        var m = q.filter(function (x) { return str(x.model).toLowerCase() === md[0].toLowerCase(); })[0] || null;
-        var n = m ? toNum(m.n) : null, need = m ? toNum(m.need) : null, wr = m ? toNum(m.winrate) : null, ex = m ? toNum(m.expectancy_r) : null;
-        if (wr !== null && wr <= 1) wr *= 100;
-        var learning = !!m && need !== null && need > 0 && n !== null && n < need;
-        var full = m && m.status ? String(m.status) : '';
-        var status = !m ? (g ? 'Prüfung aus' : '—') : learning ? 'Lernt noch · ' + fmt(n, 0) + '/' + fmt(need, 0)
-          : /^gesperrt/i.test(full) || (!m.live && !full) ? 'Gesperrt' : /aus/i.test(full) && m.live ? 'Ohne Prüfung' : m.live ? 'Freigegeben' : 'Gesperrt';
-        var tip = md[0] + ': ' + (full || status) + (n !== null ? '\nSchattentrades: ' + fmt(n, 0) + (need ? ' (nötig ' + fmt(need, 0) + ')' : '') : '') +
-          '\nTreffer = Anteil gewonnener Schattentrades, Ø R = durchschnittliches Ergebnis im Verhältnis zum Risiko.';
-        var live = m ? !!m.live : null;
-        var v1 = sc ? toNum(sc[md[1] + '_long']) : null, v2 = sc ? toNum(sc[md[1] + '_short']) : null;
-        return '<div class="qm" title="' + esc(tip) + '"><div class="qm-top"><span class="qm-name">' + md[0] + '</span>' +
-          (live === null ? '' : '<span class="qm-live' + (live ? ' yes' : '') + '">' + (live ? 'Live' : 'Nur Test') + '</span>') + '</div>' +
-          '<div class="qm-status">' + esc(status) + '</div>' +
-          (learning ? '<div class="bar"><i style="width:' + clamp(n / need * 100, 0, 100).toFixed(0) + '%"></i></div>' : '') +
-          '<div class="qm-stats"><span>Treffer <b>' + (wr === null ? '—' : esc(fmt(wr, 0)) + ' %') + '</b></span>' +
-          '<span>Ø <b>' + (ex === null ? '—' : esc(fmtSigned(ex, 2)) + ' R') + '</b></span></div>' +
-          '<div class="qm-div"></div>' + scoreRow('up', v1) + scoreRow('down', v2) + '</div>';
-      }).join('');
-    }
+    if (classic && !sc && !(g && (arr(g.methods).length || arr(g.quality).length))) {
+      rows = [];
+      html = '<div class="q-empty">Klassischer Modus – Methoden und Qualitätskontrolle gibt es nur im adaptiven Modus.</div>';
+    } else if (!rows.length) {
+      html = '<div class="q-empty">' + (g ? 'Keine Methoden-Daten vom Bot.' : '—') + '</div>';
+    } else html = rows.map(methodHTML).join('');
     setHTML('s-models', html);
+    var nAct = rows.filter(function (m) { return methodState(m).key === 'live'; }).length;
+    var hasLiveData = rows.some(function (m) { return !m.stopped; });
+    var sumTxt = hasLiveData && rows.length ? nAct + ' von ' + rows.length + ' Methoden handeln gerade live.' : '';
 
-    var stEl = $('s-state'), txt, cls = 's-state';
+    /* Kopfzeile: stärkstes aktuelles Signal (Balken mit Markierung = Mindest-Signalstärke) */
+    var b = sc ? bestSignal(sc, rows) : null, head = '';
+    if (b) {
+      var ready = min !== null && b.v >= min && b.v > 0;
+      head = '<span class="s-sig' + (ready ? ' ready' : '') + '">' +
+        (b.dir ? '<i class="' + b.dir + '">' + (b.dir === 'up' ? '▲' : '▼') + '</i>' : '<i></i>') + '<span class="s-sig-m">' + esc(b.model) + '</span>' +
+        '<span class="sc-bar"><i class="sc-fill" style="width:' + (clamp(b.v, 0, 1) * 100).toFixed(1) + '%"></i>' +
+        (min !== null ? '<i class="sc-min" style="left:' + (clamp(min, 0, 1) * 100).toFixed(1) + '%"></i>' : '') + '</span>' +
+        '<span class="sc-v">' + esc(fmt(b.v, 2)) + '</span></span>';
+    } else if (min !== null) head = 'Min.-Score ' + esc(fmt(min, 2));
+    else if (sumTxt) head = esc(nAct + '/' + rows.length + ' live');
+    setHTML('s-min', head);
+    $('s-min').title = (b ? 'Stärkstes aktuelles Signal: ' + (b.dir === 'up' ? 'Kauf ' : b.dir === 'down' ? 'Verkauf ' : '') + b.model + ' ' + fmt(b.v, 2) +
+      (min !== null ? ' – gehandelt wird ab ' + fmt(min, 2) + ' (Markierung im Balken, inkl. Aufschlag der Vorsichtsstufe)' : '') + '.\n' : '') +
+      (min !== null && !b ? 'Mindest-Signalstärke (inkl. Aufschlag der Vorsichtsstufe).\n' : '') + sumTxt;
+
+    /* Zustand nur, wenn er etwas sagt: gesperrt oder (noch) keine Signaldaten */
+    var stEl = $('s-state'), cls = 's-state', inner = '';
     if (!sc) {
-      txt = classic ? '' : s.status === 'RUNNING' || s.status === 'PAUSED' ? 'Sammle Marktdaten …' : 'Keine Signaldaten – der Bot läuft nicht.';
-    } else if (sc.blocked) { txt = 'Gesperrt: ' + sc.blocked; cls += ' blocked'; }
-    else { txt = 'Bereit – ein Balken muss die Markierung erreichen.'; cls += ' ready'; }
-    setText(stEl, txt);
+      inner = classic ? '' : (s.status === 'RUNNING' || s.status === 'PAUSED') ? 'Sammle Marktdaten …' : 'Keine Signaldaten – der Bot läuft nicht.';
+    } else if (sc.blocked) { inner = 'Gesperrt: ' + esc(sc.blocked); cls += ' blocked'; }
+    setHTML(stEl, inner);
     setCls(stEl, cls);
-    show(stEl, !!txt);
+    stEl.title = inner ? stEl.textContent : '';
+    show(stEl, !!inner);
 
     var st = objOrNull(s.stats), foot = [];
     var sk = st ? obj(st.skipped) : {};

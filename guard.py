@@ -31,6 +31,23 @@ from __future__ import annotations
 #                          Schatten-Ergebnisse vorliegen UND Ø R der letzten 20 > 0,05 UND
 #                          Trefferquote der letzten 20 >= 1/(1+CRV) + 0,05.
 #
+# v3 – mehrere Methoden (signals.ALL_MODELS), jede mit eigenem Schatten-Gate:
+#   * Trendfilter je Methode: Breakout/Pullback nur mit dem Trend (M15 bzw. M5+M15),
+#     Reversion/Range-Ausbruch nie gegen einen klaren M15-Trend, News-Methoden ohne
+#     Trendfilter (die Nachricht bestimmt die Richtung).
+#   * News-STOPP: Im Fenster NACH einer wichtigen Veröffentlichung (nur Bedingungen
+#     "calendar_post"/"headline_burst"/"headline_severe") dürfen News-Momentum (bis 20 Min)
+#     und News-Fade (bis 15 Min) trotzdem handeln, wenn NEWS_TRADING an ist – mit halbem
+#     News-Faktor wie bei VORSICHT. Vor einem Termin ("calendar_pre") handelt niemand.
+#   * Setups mit setup_id (Range-Ausbruch je Tag+Richtung, News je Veröffentlichung) werden
+#     nur einmal genutzt (Schatten- ODER Live-Trade); im Zustand gespeichert.
+#   * Einsatz (auto_risk_pct): Grund = Sitzungs-Einsatz. Mit AUTO_RISK und nachgewiesener
+#     Stärke (Schatten-Gate mit mind. max(SHADOW_MIN_SAMPLES, 10) Ergebnissen bestanden):
+#     halbes Kelly aus den letzten 30 Schatten-Ergebnissen (Trefferquote Laplace-geglättet,
+#     b = Ø Gewinn-R / Ø Verlust-R), skaliert mit dem Signal-Score (voll ab Mindest-Score + 0,2),
+#     nie unter dem Grund-Einsatz und nie über max(Grund, AUTO_RISK_MAX_PCT). Schatten-Ergebnisse
+#     sind eine Messung der Vergangenheit – keine Garantie.
+#
 # Manuelle Trades zählen nicht für die Frequenz und nicht für die Verlustserie.
 # Zustand (Trades heute, Verlustserie, Pausen) wird optional in einer kleinen
 # JSON-Datei gespeichert, damit ein Neustart die Bremsen nicht aushebelt.
@@ -55,7 +72,9 @@ from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from indicators import TrendTracker
-from signals import signal_holds
+from signals import (ALL_MODELS, FADE_BIAS_BLOCK, FADE_WINDOW_MIN, MODEL_LABELS, NEWS_FADE, NEWS_MODELS,
+                     NEWS_MOMENTUM, NEWS_WINDOW_MIN, RANGE, REVERSION, MarketContext, methods_from_cfg, release_of,
+                     signal_holds)
 
 CAUTION_LEVELS = ("normal", "vorsichtig", "sehr_vorsichtig")
 CAUTION_LABELS = {"normal": "Normal", "vorsichtig": "Vorsichtig", "sehr_vorsichtig": "Sehr vorsichtig"}
@@ -88,12 +107,23 @@ SHADOW_KEEP = 200            # so viele Ergebnisse werden gespeichert
 SHADOW_DEFAULT_TIMEOUT_MIN = 20.0
 CAND_MAX_GAP_SEC = 10.0      # länger kein Tick -> Kandidat verfällt
 CAND_MAX_EXTRA_SEC = 15.0    # bestätigter Kandidat verfällt nach CONFIRM_SEC + 15 s
-MODELS = ("Breakout", "Reversion")
+MODELS = ALL_MODELS
+NEWS_EXEMPT_STOP_KINDS = frozenset(("calendar_post", "headline_burst", "headline_severe"))
+USED_KEEP_SEC = 3 * 86400.0  # genutzte Setups so lange merken
+AUTO_RISK_WINDOW = 30        # Kelly aus den letzten 30 Schatten-Ergebnissen
+AUTO_RISK_MIN_SAMPLES = 10   # mindestens so viele Ergebnisse (bzw. SHADOW_MIN_SAMPLES, falls größer)
+AUTO_RISK_SCORE_SPAN = 0.2   # volle Kelly-Größe ab Mindest-Score + 0,2
 TREND_DE = {"UP": "aufwärts", "DOWN": "abwärts", "FLAT": "seitwärts"}
 
 
 def _de_num(x: float, digits: int = 2) -> str:
     return f"{x:.{digits}f}".replace(".", ",")
+
+
+def de_pct(x: float) -> str:
+    """Prozentwert deutsch, ohne überflüssige Nullen (3,2 / 1 / 0,25)."""
+    v = round(float(x), 2 if abs(x) < 1 else 1)
+    return f"{v:g}".replace(".", ",")
 
 
 def _de_pair(a: float, b: float) -> Tuple[str, str]:
@@ -188,6 +218,75 @@ def risk_lot(equity: float, risk_pct: float, risk_mult: float, sl_dist: float, s
     if vol < volume_min - 1e-12:
         return 0.0
     return vol
+
+
+# =============================================================================
+#  Auto-Einsatz (halbes Kelly aus dem Schattenhandel)
+# =============================================================================
+def kelly_fraction(p: float, b: float) -> float:
+    """Kelly-Anteil f* = p - (1-p)/b  (p = Trefferquote, b = Ø Gewinn-R / Ø Verlust-R).
+    b unendlich (keine Verluste) -> p; b <= 0 -> -1 (kein Einsatz)."""
+    if b <= 0:
+        return -1.0
+    if math.isinf(b):
+        return float(p)
+    return float(p) - (1.0 - float(p)) / float(b)
+
+
+def auto_risk_pct(base_pct: float, r_values: List[float], live: bool, min_samples: int,
+                  score: Optional[float] = None, min_score: Optional[float] = None, enabled: bool = True,
+                  max_pct: float = 5.0) -> Tuple[float, str, Dict[str, Any]]:
+    """Effektiver Einsatz je Trade in % (rein, zeitlos).
+
+    base_pct: Sitzungs-Einsatz; r_values: Schatten-Ergebnisse des Modells in R (alt -> neu);
+    live: Modell hat das Schatten-Gate mit min_samples bestanden. Rückgabe (Prozent, deutscher Grund, Details).
+    effektiv = clamp(max(base, f_scaled), base, max(base, max_pct)) mit
+    f = max(0, Kelly/2) x 100 und f_scaled = f x clip((score - min_score) / 0.2, 0, 1)."""
+    base = float(base_pct)
+    cap = max(base, float(max_pct))
+    need = max(int(min_samples), AUTO_RISK_MIN_SAMPLES)
+    n = len(r_values)
+    info: Dict[str, Any] = {"n": n, "need": need, "p": None, "b": None, "kelly": None, "half_pct": None,
+                            "scale": None, "cap": cap}
+    if not enabled:
+        return base, f"Einsatz {de_pct(base)} % (Auto-Einsatz aus)", info
+    if n < need:
+        return base, f"Einsatz {de_pct(base)} % (Grund-Einsatz – erst {n}/{need} Schatten-Ergebnisse)", info
+    if not live:
+        return base, f"Einsatz {de_pct(base)} % (Grund-Einsatz – Modell im Schattenhandel nicht stark genug)", info
+    last = [float(r) for r in r_values[-AUTO_RISK_WINDOW:]]
+    wins = [r for r in last if r > 0]
+    losses = [-r for r in last if r < 0]
+    p = (len(wins) + 1.0) / (len(last) + 2.0)                 # Laplace-geglättet
+    if not wins:
+        b = 0.0
+    elif not losses:
+        b = math.inf
+    else:
+        b = (sum(wins) / len(wins)) / (sum(losses) / len(losses))
+    k = kelly_fraction(p, b)
+    half = max(0.0, k / 2.0) * 100.0
+    scale = 1.0
+    if score is not None and min_score is not None:
+        scale = clip01((float(score) - float(min_score)) / AUTO_RISK_SCORE_SPAN)
+    scaled = half * scale
+    eff = min(max(base, scaled), cap)
+    eff = round(eff, 2)
+    info.update(p=p, b=b, kelly=k, half_pct=half, scale=scale, scaled_pct=scaled)
+    wr = 100.0 * len(wins) / len(last)
+    if eff > base + 1e-9:
+        txt = f"Einsatz {de_pct(eff)} % (Kelly ½ aus {len(last)} Schatten-Trades, {wr:.0f} % Treffer"
+        if scaled > cap + 1e-9:
+            txt += f", gedeckelt auf {de_pct(cap)} %"
+        elif scale < 0.999:
+            txt += f", Signal-Score {scale * 100:.0f} %"
+        return eff, txt + ")", info
+    return base, (f"Einsatz {de_pct(base)} % (Kelly ½ = {de_pct(scaled)} % aus {len(last)} Schatten-Trades – "
+                  f"nicht über dem Grund-Einsatz)"), info
+
+
+def clip01(x: float) -> float:
+    return 0.0 if x < 0 else 1.0 if x > 1 else float(x)
 
 
 # =============================================================================
@@ -380,6 +479,11 @@ class TradeGovernor:
         self.last_decision = ""
         self.last_decision_ts = 0.0
         self.shadow_done: List[Dict[str, Any]] = []   # zuletzt abgeschlossene Schattentrades (für Logs)
+        self._used: Dict[str, float] = {}             # genutzte Setups (setup_id -> Zeit)
+        self.method_status: Dict[str, Dict[str, Any]] = {}   # vom Modell (signals.AdaptiveModel.status)
+        self.last_risk_pct: Optional[float] = None
+        self.last_risk_reason = ""
+        self._news_seen: Any = None                   # letzte News-Bewertung (für den Methoden-Status)
         self._load_state()
 
     # --- Zeit-Helfer ----------------------------------------------------------------
@@ -468,7 +572,9 @@ class TradeGovernor:
         strict = p.level != "normal"
         want = "UP" if side == "BUY" else "DOWN"
         against = "DOWN" if side == "BUY" else "UP"
-        if model == "Reversion":
+        if model in NEWS_MODELS:
+            return None                      # die Nachricht bestimmt die Richtung
+        if model in (REVERSION, RANGE):
             s = self.trend.state(15)
             if s is None:
                 return ("M15-Trend noch unbekannt (zu wenig Kursdaten)", "Trend unbekannt") if strict else None
@@ -507,16 +613,32 @@ class TradeGovernor:
             return Decision(False, f"Signal {side} {model} abgelehnt: {tr[0]}", key=tr[1], min_score=base_min)
         return None
 
+    def news_trade_window(self, news: Any, model: str, now: float) -> bool:
+        """Darf eine News-Methode trotz News-STOPP handeln? Nur mit NEWS_TRADING, nur NACH einer
+        Veröffentlichung (keine "calendar_pre"-Sperre aktiv) und nur im Fenster der Methode."""
+        if model not in NEWS_MODELS or not bool(getattr(self.cfg, "news_trading", True)) or news is None:
+            return False
+        rel = release_of(news)
+        kinds = getattr(news, "stop_kinds", None)
+        if rel is None or kinds is None or not set(kinds) <= NEWS_EXEMPT_STOP_KINDS:
+            return False
+        if model == NEWS_MOMENTUM and rel.get("kind") != "data":
+            return False
+        mins = (now - float(rel["time"])) / 60.0
+        return -0.5 <= mins <= (NEWS_WINDOW_MIN if model == NEWS_MOMENTUM else FADE_WINDOW_MIN)
+
     def _operational(self, now: float, news: Any, side: str, score: Optional[float],
-                     base_min: float) -> Optional[Decision]:
+                     base_min: float, model: str = "") -> Optional[Decision]:
         """Betriebsregeln (auch im klassischen Modus). None = alles frei."""
         p = self.params
         self._roll(now)
         lvl = str(getattr(news, "level", "NORMAL") or "NORMAL").upper() if news is not None else "NORMAL"
         nreason = str(getattr(news, "reason", "") or "") if news is not None else ""
         if lvl == "STOPP":
-            return Decision(False, f"News-Stopp: {nreason or 'wichtige Nachrichten'}", key="News-Stopp",
-                            min_score=base_min)
+            if not (model and self.news_trade_window(news, model, now)):
+                return Decision(False, f"News-Stopp: {nreason or 'wichtige Nachrichten'}", key="News-Stopp",
+                                min_score=base_min)
+            lvl = "VORSICHT"             # News-Methode im Fenster nach der Veröffentlichung: wie VORSICHT
         if self.is_day_stopped(now):
             return Decision(False, f"Schluss für heute: {self.loss_streak} Verluste in Folge", key="Tagesstopp",
                             min_score=base_min)
@@ -542,7 +664,8 @@ class TradeGovernor:
                 bias = float(getattr(news, "bias", 0.0) or 0.0)
             except (TypeError, ValueError):
                 bias = 0.0
-            if (side == "BUY" and bias <= -NEWS_BIAS_BLOCK) or (side == "SELL" and bias >= NEWS_BIAS_BLOCK):
+            block = FADE_BIAS_BLOCK if model == NEWS_FADE else NEWS_BIAS_BLOCK
+            if (side == "BUY" and bias <= -block) or (side == "SELL" and bias >= block):
                 arrow = "▼ fallend" if bias < 0 else "▲ steigend"
                 return Decision(False, f"{side} gegen die News-Tendenz (Gold {arrow})", key="News-Tendenz",
                                 min_score=need)
@@ -580,8 +703,8 @@ class TradeGovernor:
                     c.plan, c.last, c.obs = plan, now, c.obs + 1
                 else:
                     details = getattr(plan, "details", {}) or {}
-                    timeout = (float(getattr(prof, "time_stop_min", 0) or 0) * 60.0
-                               if getattr(self.cfg, "time_stop_enabled", True) else 0.0)
+                    ts_min = details.get("time_stop_min") or getattr(prof, "time_stop_min", 0) or 0
+                    timeout = (float(ts_min) * 60.0 if getattr(self.cfg, "time_stop_enabled", True) else 0.0)
                     self._cand = _Candidate(plan.side, plan.model, plan, now, now, details.get("level"),
                                             details.get("ref"), timeout or SHADOW_DEFAULT_TIMEOUT_MIN * 60.0,
                                             str(getattr(prof, "key", "")))
@@ -620,13 +743,20 @@ class TradeGovernor:
 
         # --- bestätigt: Schattentrade (unabhängig davon, ob live gehandelt wird) ---------
         plan = c.plan
+        details = getattr(plan, "details", {}) or {}
+        setup = str(details.get("setup_id") or "")
+        if setup and setup in self._used:
+            self._cand = None
+            return Decision(False, f"Signal {c.side} {c.model}: Setup schon genutzt", key="Setup genutzt",
+                            min_score=base_min)
         if p.shadow_quality and not self.shadow.has_open(c.model) and f is not None:
             entry = f.ask if c.side == "BUY" else f.bid
-            self.shadow.open_trade(c.model, c.side, entry, plan.sl_dist, plan.tp_dist, now, c.timeout_sec,
-                                   c.session)
+            if self.shadow.open_trade(c.model, c.side, entry, plan.sl_dist, plan.tp_dist, now, c.timeout_sec,
+                                      c.session) and setup:
+                self.mark_used(setup, now)
 
-        weighted = float(getattr(plan, "details", {}).get("weighted", plan.score))
-        op = self._operational(now, news, c.side, weighted, base_min)
+        weighted = float(details.get("weighted", plan.score))
+        op = self._operational(now, news, c.side, weighted, base_min, model=c.model)
         if op is not None:
             op.reason = f"Signal {c.side} {c.model} abgelehnt: {op.reason}"
             self._set_last(op.reason, now)
@@ -641,12 +771,21 @@ class TradeGovernor:
                 self._set_last(d.reason, now)
                 return d
 
-        mult = self._risk_mult(news)
+        mult = 0.5 if self.news_trade_window(news, c.model, now) else self._risk_mult(news)
+        try:
+            factor = max(0.0, min(1.0, float(details.get("risk_factor", 1.0) or 1.0)))
+        except (TypeError, ValueError):
+            factor = 1.0
         need = base_min + (NEWS_SCORE_BONUS if mult < 1.0 else 0.0)
+        notes = []
+        if mult < 1.0:
+            notes.append("halbes Risiko wegen News")
+        if factor < 1.0:
+            notes.append(f"Methode × {_de_num(factor, 1)}")
         d = Decision(True, f"Signal {c.side} {c.model} freigegeben (Score {_de_num(weighted)}, "
                            f"CRV {_de_num(plan.tp_dist / plan.sl_dist if plan.sl_dist else 0, 1)}"
-                           f"{', halbes Risiko wegen News' if mult < 1.0 else ''})",
-                     risk_mult=mult, min_score=min(0.95, need), key="Freigabe", plan=plan)
+                           f"{', ' + ', '.join(notes) if notes else ''})",
+                     risk_mult=mult * factor, min_score=min(0.95, need), key="Freigabe", plan=plan)
         self._set_last(d.reason, now)
         return d
 
@@ -670,13 +809,60 @@ class TradeGovernor:
         return op.reason if op is not None else ""
 
     # --- Trade-Ereignisse ------------------------------------------------------------------
-    def on_trade_opened(self, now: float, manual: bool = False) -> None:
+    def on_trade_opened(self, now: float, manual: bool = False, plan: Any = None) -> None:
         self._roll(now)
         self._cand = None
         if manual:
             return
+        setup = str((getattr(plan, "details", None) or {}).get("setup_id") or "") if plan is not None else ""
+        if setup:
+            self._used[setup] = now
         self._opened.append((now, self.day_key(now)))
         self._save_state()
+
+    # --- Setups / Kontext / Einsatz (v3) ------------------------------------------------
+    def mark_used(self, setup: str, now: float) -> None:
+        if not setup:
+            return
+        for k in [k for k, t in self._used.items() if now - t > USED_KEEP_SEC]:
+            del self._used[k]
+        self._used[setup] = now
+        self._save_state()
+
+    def used_setups(self) -> frozenset:
+        return frozenset(self._used)
+
+    def context(self, now: float, news: Any, tape: Any, cfg: Any = None) -> MarketContext:
+        """Kontext für signals.AdaptiveModel.evaluate (Trend, M5-EMA, Kurs-Gedächtnis, News, Methoden)."""
+        cfg = cfg if cfg is not None else self.cfg
+        self._news_seen = news
+        fr5 = self.trend.frames.get(5)
+        ema = fr5.ema_fast if fr5 is not None and fr5.n >= fr5.fast else None
+        atr5 = fr5.atr if fr5 is not None and fr5.n >= fr5.fast else None
+        return MarketContext(now=now, trend=self.trend.states(), m5_ema=ema, m5_atr=atr5, tape=tape, news=news,
+                             news_trading=bool(getattr(cfg, "news_trading", True)),
+                             methods=methods_from_cfg(cfg), min_rr=self.params.min_rr,
+                             used=frozenset(self._used))
+
+    def model_r_values(self, model: str) -> List[float]:
+        return [float(r["r"]) for r in self.shadow.records if r.get("model") == model]
+
+    def auto_risk(self, model: str, base_pct: float, score: Optional[float] = None,
+                  min_score: Optional[float] = None, cfg: Any = None) -> Tuple[float, str]:
+        """Einsatz für einen Trade dieses Modells (siehe auto_risk_pct). Merkt sich das Ergebnis
+        für den Snapshot (auto_risk.last_pct / last_reason)."""
+        cfg = cfg if cfg is not None else self.cfg
+        p = self.params
+        need = max(p.shadow_min_samples, AUTO_RISK_MIN_SAMPLES)
+        enabled = bool(getattr(cfg, "auto_risk", True))
+        if str(getattr(cfg, "lot_mode", "risk")) != "risk":
+            pct, reason = float(base_pct), "Auto-Einsatz nur bei Positionsgröße 'Risiko pro Trade'"
+        else:
+            live = bool(p.shadow_quality) and self.shadow.gate(model, need)[0]
+            pct, reason, _ = auto_risk_pct(base_pct, self.model_r_values(model), live, need, score, min_score,
+                                           enabled, float(getattr(cfg, "auto_risk_max_pct", 5.0) or 5.0))
+        self.last_risk_pct, self.last_risk_reason = pct, f"{model}: {reason}"
+        return pct, reason
 
     def on_trade_closed(self, now: float, profit: float, r_multiple: Optional[float] = None,
                         manual: bool = False) -> str:
@@ -729,6 +915,52 @@ class TradeGovernor:
             })
         return out
 
+    def methods(self, status: Optional[Dict[str, Dict[str, Any]]] = None,
+                now: Optional[float] = None) -> List[Dict[str, Any]]:
+        """Je Methode: eingeschaltet, aktiv, warum (deutsch), Schatten-Statistik, live.
+        state: "aus" | "lernt" | "gesperrt" (Qualität oder Betriebsregel, z. B. News-Stopp/Pause) |
+        "wartet" (in dieser Lage nicht vorgesehen, z. B. nachts / außerhalb des News-Fensters) | "live"."""
+        status = self.method_status if status is None else status
+        enabled_set = methods_from_cfg(self.cfg)
+        out = []
+        for q in self.quality():
+            model = q["model"]
+            st = status.get(model) or {}
+            enabled = model in enabled_set
+            route_ok = bool(st.get("route"))
+            why = str(st.get("why") or "")
+            block = None
+            if now is not None and enabled and route_ok:
+                try:
+                    block = self._operational(now, self._news_seen, "", None, 0.0, model=model)
+                except Exception:  # pragma: no cover - Snapshot darf nie scheitern
+                    block = None
+            if not enabled:
+                state, why = "aus", "Aus (Einstellungen)"
+            elif not q["live"]:
+                state = "lernt" if q["need"] and q["n"] < q["need"] else "gesperrt"
+                text = str(q["status"])
+                text = text[:1].upper() + text[1:]
+                why = text if not why or why.startswith("Aktiv") else f"{text} · {why}"
+                if block is not None:
+                    why = f"{block.reason} · {why}"
+            elif not route_ok:
+                state = "wartet"
+                why = why or "Gerade nicht aktiv"
+            elif block is not None:
+                state, why = "gesperrt", block.reason
+            else:
+                state = "live"
+                why = why or "Aktiv – wartet auf Signal"
+            out.append({
+                "model": model, "label": MODEL_LABELS.get(model, model), "enabled": enabled,
+                "active": bool(enabled and route_ok and q["live"] and block is None), "state": state, "why": why,
+                "n": q["n"], "need": q["need"], "winrate": q["winrate"], "expectancy_r": q["expectancy_r"],
+                "rr": q["rr"], "live": q["live"], "news": model in NEWS_MODELS,
+                "risk_factor": st.get("risk_factor"), "score": st.get("score"), "shadow_open": q["shadow_open"],
+            })
+        return out
+
     def snapshot(self, now: float) -> Dict[str, Any]:
         p = self.params
         self._roll(now)
@@ -757,7 +989,7 @@ class TradeGovernor:
             "confirm_sec": p.confirm_sec, "min_rr": p.min_rr, "min_score_bonus": p.min_score_bonus,
             "cooldown_after_loss_min": p.cooldown_after_loss_min, "loss_pause_min": p.loss_pause_min,
             "shadow_quality": p.shadow_quality, "shadow_min_samples": p.shadow_min_samples,
-            "quality": self.quality(), "pending": pending,
+            "quality": self.quality(), "methods": self.methods(now=now), "pending": pending,
             "last_decision": self.last_decision,
         }
 
@@ -771,6 +1003,7 @@ class TradeGovernor:
             "loss_streak": self.loss_streak, "day": self._day,
             "blocked_until": self.blocked_until, "block_reason": self.block_reason, "block_key": self.block_key,
             "day_stopped": self.day_stopped,
+            "used": {k: round(t, 3) for k, t in self._used.items()},
         }
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -799,5 +1032,12 @@ class TradeGovernor:
             self.block_key = str(data.get("block_key") or "")
             ds = data.get("day_stopped")
             self.day_stopped = str(ds) if ds else None
+            used = data.get("used")
+            if isinstance(used, dict):
+                for k, t in used.items():
+                    try:
+                        self._used[str(k)] = float(t)
+                    except (TypeError, ValueError):
+                        continue
         except (OSError, ValueError, TypeError):
             pass

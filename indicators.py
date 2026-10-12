@@ -12,6 +12,13 @@ verzerren.
   SecondSampler   1-Sekunden-Stichproben: Volatilität und Momentum-Z-Score
   FeatureEngine   bündelt alles zu einem Merkmals-Snapshot pro Tick
   TrendTracker    übergeordneter Trend (M5/M15-Kerzen aus M1/Ticks): EMA20 vs. EMA50 + Steigung
+  BarTape         Kurs-Gedächtnis (M1-Kerzen ~25 h + Sekundenkurse ~40 min) für Session-Range
+                  (Asien-Range) und News-Modelle - mit Umrechnung Server-Zeit -> UTC
+
+Zeitbasis (v3): MT5 liefert Kerzen- und Tick-Zeiten in der SERVER-Zeit des Brokers (oft UTC+2/+3),
+die Sitzungen (regime.py) rechnen dagegen mit echter UTC-Zeit. BarTape speichert Server-Zeiten
+und rechnet mit `utc_offset` (Server - UTC, auf 15 Min gerundet) um. Die Engine schätzt den Versatz
+bei jedem neuen Tick aus Tick-Zeit minus Rechner-Uhr (set_offset_from); im Backtest/Simulator ist er 0.
 """
 
 from __future__ import annotations
@@ -280,11 +287,13 @@ class FeatureEngine:
         self.ema_fast = TimeEWMA(15.0)
         self.ema_slow = TimeEWMA(90.0)
         self.spread = TimeEWVar(600.0)
+        self.tape = BarTape()
         self._last_mid: float | None = None
         self.last: Features | None = None
 
     def seed(self, rates: list) -> int:
         n = self.bars.seed(rates)
+        self.tape.seed(rates)
         spreads = [float(r[6]) * self.point for r in rates if len(r) > 6 and r[6] is not None and r[6] > 0]
         if len(spreads) >= 5:
             recent = spreads[-60:]
@@ -300,6 +309,7 @@ class FeatureEngine:
         hi, lo, warm = self.extrema.snapshot(t_ms)
         self.extrema.add(t_ms, bid, ask)
         self.bars.update(t_ms, mid)
+        self.tape.update(t_ms, mid)
         self.sampler.update(t_ms, mid)
         if self._last_mid is not None and mid != self._last_mid:
             d = 1.0 if mid > self._last_mid else -1.0
@@ -447,3 +457,155 @@ class TrendTracker:
 
     def states(self) -> dict:
         return {f"m{m}": fr.state() for m, fr in sorted(self.frames.items())}
+
+
+# =============================================================================
+#  Kurs-Gedächtnis für Session-Range und News-Modelle (v3)
+# =============================================================================
+class BarTape:
+    """Abgeschlossene M1-Kerzen (Server-Zeit, Minutenbeginn) + letzter Kurs je Sekunde.
+
+    Alle Abfragen nehmen UTC-Zeiten (Unix-Sekunden) und rechnen mit `utc_offset`
+    (Server-Zeit minus UTC) um. Bei der Engine wird der Versatz aus jedem neuen Tick
+    geschätzt (set_offset_from), im Backtest/Simulator sind Server-Zeit und UTC gleich."""
+
+    OFFSET_STEP = 900.0              # Zeitzonen-Versätze sind Vielfache von 15 Minuten
+    OFFSET_MAX = 15 * 3600.0         # Plausibilitätsgrenze
+
+    def __init__(self, max_bars: int = 1500, max_secs: int = 2400) -> None:
+        self.bars: deque[tuple[int, float, float, float, float]] = deque(maxlen=max_bars)
+        self.secs: deque[tuple[int, float]] = deque(maxlen=max_secs)
+        self.utc_offset = 0.0
+        self.closed_count = 0        # zählt jede abgeschlossene Kerze (Cache-Schlüssel)
+        self._cur: list | None = None   # [Minute (Server), o, h, l, c]
+
+    # --- Versatz Server-Zeit -> UTC -------------------------------------------
+    def set_offset_from(self, server_sec: float, utc_now: float) -> float:
+        """Versatz aus einem FRISCHEN Tick schätzen (auf 15 Min gerundet). Unplausibel -> unverändert."""
+        diff = float(server_sec) - float(utc_now)
+        if abs(diff) <= self.OFFSET_MAX:
+            self.utc_offset = round(diff / self.OFFSET_STEP) * self.OFFSET_STEP
+        return self.utc_offset
+
+    def to_utc(self, server_sec: float) -> float:
+        return float(server_sec) - self.utc_offset
+
+    # --- Daten ------------------------------------------------------------------
+    def seed(self, rates: Iterable[Any]) -> int:
+        """M1-Zeilen (time, open, high, low, close, ...) alt -> neu; letzte = laufende Minute."""
+        rows = []
+        for r in rates or []:
+            try:
+                rows.append((int(r[0]) // 60 * 60, float(r[1]), float(r[2]), float(r[3]), float(r[4])))
+            except (TypeError, ValueError, IndexError):
+                continue
+        if not rows:
+            return 0
+        for row in rows[:-1]:
+            self._close(row)
+        t, o, h, lo, c = rows[-1]
+        self._cur = [t, o, h, lo, c]
+        return len(rows) - 1
+
+    def _close(self, row: tuple) -> None:
+        if self.bars and row[0] <= self.bars[-1][0]:
+            return
+        self.bars.append(row)
+        self.closed_count += 1
+
+    def update(self, t_ms: int, mid: float) -> None:
+        sec = int(t_ms // 1000)
+        minute = sec // 60 * 60
+        cur = self._cur
+        if cur is None or minute > cur[0]:
+            if cur is not None:
+                self._close((cur[0], cur[1], cur[2], cur[3], cur[4]))
+            self._cur = [minute, mid, mid, mid, mid]
+        elif minute == cur[0]:
+            if mid > cur[2]:
+                cur[2] = mid
+            if mid < cur[3]:
+                cur[3] = mid
+            cur[4] = mid
+        if self.secs and self.secs[-1][0] == sec:
+            self.secs[-1] = (sec, mid)
+        elif not self.secs or sec > self.secs[-1][0]:
+            self.secs.append((sec, mid))
+
+    # --- Abfragen (UTC) -------------------------------------------------------------
+    def current(self) -> tuple | None:
+        """Laufende Minute als (UTC-Minutenbeginn, o, h, l, c) oder None."""
+        c = self._cur
+        if c is None:
+            return None
+        return (self.to_utc(c[0]), c[1], c[2], c[3], c[4])
+
+    def last_closed(self, n: int) -> list:
+        """Die letzten n abgeschlossenen Kerzen (UTC-Zeit), alt -> neu."""
+        if n <= 0:
+            return []
+        out = list(self.bars)[-n:]
+        off = self.utc_offset
+        return [(t - off, o, h, lo, c) for t, o, h, lo, c in out]
+
+    def bars_between(self, t0_utc: float, t1_utc: float) -> list:
+        """Abgeschlossene Kerzen mit UTC-Minutenbeginn in [t0, t1), alt -> neu."""
+        off = self.utc_offset
+        lo_s, hi_s = t0_utc + off, t1_utc + off
+        out = []
+        for row in reversed(self.bars):
+            if row[0] < lo_s:
+                break
+            if row[0] < hi_s:
+                out.append((row[0] - off, row[1], row[2], row[3], row[4]))
+        out.reverse()
+        return out
+
+    def samples_between(self, t0_utc: float, t1_utc: float) -> list:
+        """Sekundenkurse (UTC-Sekunde, Mid) in [t0, t1], alt -> neu."""
+        off = self.utc_offset
+        lo_s, hi_s = t0_utc + off, t1_utc + off
+        out = []
+        for sec, mid in reversed(self.secs):
+            if sec < lo_s:
+                break
+            if sec <= hi_s:
+                out.append((sec - off, mid))
+        out.reverse()
+        return out
+
+    def covers_secs(self, t_utc: float, tol: float = 5.0) -> bool:
+        """Reichen die Sekundenkurse bis zum Zeitpunkt t (UTC) zurück?"""
+        return bool(self.secs) and self.secs[0][0] - self.utc_offset <= t_utc + tol
+
+    def price_range(self, t0_utc: float, t1_utc: float) -> tuple[float, float] | None:
+        """(Hoch, Tief) im Zeitraum [t0, t1] - aus Sekundenkursen, sonst aus M1-Kerzen."""
+        if self.covers_secs(t0_utc):
+            pts = [m for _, m in self.samples_between(t0_utc, t1_utc)]
+            if pts:
+                return max(pts), min(pts)
+        rows = self.bars_between(t0_utc // 60 * 60, t1_utc)
+        cur = self.current()
+        if cur is not None and cur[0] <= t1_utc and cur[0] + 60 > t0_utc:
+            rows.append(cur)
+        if not rows:
+            return None
+        return max(r[2] for r in rows), min(r[3] for r in rows)
+
+    def price_at(self, t_utc: float) -> float | None:
+        """Letzter Kurs bis einschließlich t (UTC; Sekundenkurse bis 60 s davor, sonst Kerzen-Open/Close)."""
+        if self.covers_secs(t_utc):
+            pts = self.samples_between(t_utc - 60.0, t_utc)
+            if pts:
+                return pts[-1][1]
+        minute = t_utc // 60 * 60
+        rows = self.bars_between(minute - 60.0, minute + 60.0)
+        for t, o, h, lo, c in rows:
+            if t == minute:
+                return o
+        if rows:
+            return rows[-1][4]
+        cur = self.current()
+        if cur is not None and cur[0] == minute:
+            return cur[1]
+        return None

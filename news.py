@@ -26,6 +26,17 @@ from __future__ import annotations
 # Zeit: Intern ist alles UTC (Unix-Sekunden). assess(now)/snapshot(now)
 # bekommen die Zeit als Parameter (Tests/Backtests), die Anzeige in lokaler
 # Zeit macht das Frontend.
+#
+# v3 – Veröffentlichungen für die News-Methoden (signals.py):
+# recent_release(now) liefert die letzte wichtige Veröffentlichung der letzten 30 Min:
+#   * "data": wichtiger US-Kalendertermin (Impact High) ODER FinancialJuice-Daten-Schlagzeile
+#     ("US CPI Actual 0.4% (Forecast 0.3%)"). Kalendertermine haben kein "actual" – die
+#     Überraschung kommt aus den Daten-Schlagzeilen ±3 Min um den Termin (Mittel der Richtungen),
+#     sonst aus der Tendenz der Schlagzeilen seit 3 Min vor dem Termin.
+#   * "headline": sonst die letzte wichtige Schlagzeile (Impact high) mit ihrer Stichwort-Tendenz.
+# Daten-Veröffentlichungen haben Vorrang vor allgemeinen Schlagzeilen. Die NewsAssessment trägt
+# das Ergebnis als Feld `release` sowie `kinds`/`stop_kinds` (Art der aktiven Bedingungen, z. B.
+# "calendar_pre" = vor einem Termin, "calendar_post" = nach dem Termin).
 
 import asyncio
 import email.utils
@@ -96,6 +107,8 @@ TEXT_MAX = 2000
 
 IMPACT_WEIGHT = {"high": 1.0, "medium": 0.6, "low": 0.3}
 RELEVANT_COUNTRIES = ("USD", "ALL")
+RELEASE_LOOKBACK_SEC = 30 * 60.0        # recent_release: letzte 30 Min
+RELEASE_MATCH_SEC = 3 * 60.0            # Daten-Schlagzeile ±3 Min um den Kalendertermin
 
 
 # =============================================================================
@@ -141,6 +154,10 @@ class NewsAssessment:
     close_reason: str = ""           # z. B. "News: US-Verbraucherpreise (CPI)"
     enabled: bool = True
     computed_at: float = 0.0
+    # --- v3 ---------------------------------------------------------------------
+    release: Optional[dict] = None   # recent_release(): letzte wichtige Veröffentlichung (30 Min) oder None
+    kinds: list = field(default_factory=list)       # Art aller aktiven Bedingungen
+    stop_kinds: list = field(default_factory=list)  # Art der STOPP-Bedingungen (z. B. "calendar_pre")
 
     @property
     def bias_text(self) -> str:
@@ -181,6 +198,7 @@ class NewsAssessment:
             "sources": self.sources,
             "upcoming": self.upcoming,
             "headlines": self.headlines,
+            "release": dict(self.release) if isinstance(self.release, dict) else None,
         }
 
 
@@ -993,7 +1011,8 @@ class NewsMonitor:
             item = dict(raw)
             c = classify(item.get("text") or item.get("title") or "", src, title=item.get("title"))
             item.update(source=src, impact=c.impact, bias=c.bias, tags=c.tags, severe=c.severe,
-                        market_tags=c.market_tags, trump_post=c.trump_post)
+                        market_tags=c.market_tags, trump_post=c.trump_post,
+                        release_bias=_release_bias(item.get("title") or "") if src == "headlines" else None)
             store[ident] = item
             added += 1
         # aufräumen: zu alte / zu viele Einträge
@@ -1148,7 +1167,8 @@ class NewsMonitor:
                 name = event_title_de(ev["title"], ev["country"])
                 if ev["impact"] == "High":
                     if -after <= dt <= before:
-                        conds.append(_Cond(2, 0, self._event_reason(name, dt, after), ev["t"] + after, "calendar"))
+                        conds.append(_Cond(2, 0, self._event_reason(name, dt, after), ev["t"] + after,
+                                           "calendar_pre" if dt >= 0 else "calendar_post"))
                     if s.close_before_high and 0.0 <= dt <= CLOSE_BEFORE_SEC:
                         if close_ev is None or ev["t"] < close_ev["t"]:
                             close_ev = ev
@@ -1212,11 +1232,86 @@ class NewsMonitor:
             until=until,
             enabled=True,
             computed_at=now,
+            release=self._release(now, s),
+            kinds=sorted({c.kind for c in conds}),
+            stop_kinds=sorted({c.kind for c in conds if c.rank >= 2}),
         )
         if close_ev is not None:
             res.close_key = f"{_iso(close_ev['t'])}|{close_ev['country']}|{close_ev['title']}"
             res.close_reason = f"News: {event_title_de(close_ev['title'], close_ev['country'])}"
         return res
+
+    # ------------------------------------------------------------------ Veröffentlichungen (v3)
+    def recent_release(self, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """Letzte wichtige Veröffentlichung der letzten 30 Min (oder None). Wirft nie.
+
+        {"title", "time" (Unix), "minutes_since", "surprise_bias" (-1..1, 0 = keine/unklar),
+         "source" ("calendar"|"headline"), "impact" ("high"), "kind" ("data"|"headline"),
+         "has_actual" (Ist/Prognose-Schlagzeile gefunden), "id"}"""
+        try:
+            now = time.time() if now is None else float(now)
+            return self._release(now, self.settings())
+        except Exception as exc:  # pragma: no cover - Sicherheitsnetz
+            log.debug("recent_release fehlgeschlagen: %r", exc)
+            return None
+
+    @staticmethod
+    def _rb(item: Dict[str, Any]) -> Optional[int]:
+        if "release_bias" not in item:
+            item["release_bias"] = _release_bias(item.get("title") or "")
+        return item["release_bias"]
+
+    def _release(self, now: float, s: NewsSettings) -> Optional[Dict[str, Any]]:
+        if not s.enabled:
+            return None
+        heads: List[Dict[str, Any]] = []
+        if s.headlines:
+            heads = [i for i in self._recent("headlines", now, RELEASE_LOOKBACK_SEC + RELEASE_MATCH_SEC)]
+        data_heads = [i for i in heads if self._rb(i) is not None and i.get("impact") == "high"]
+
+        def out(t: float, title: str, bias: float, source: str, kind: str, has_actual: bool) -> Dict[str, Any]:
+            b = max(-1.0, min(1.0, float(bias)))
+            return {"title": title, "time": round(float(t), 3),
+                    "minutes_since": round(max(0.0, now - t) / 60.0, 2), "surprise_bias": round(b, 2),
+                    "source": source, "impact": "high", "kind": kind, "has_actual": bool(has_actual),
+                    "id": f"{source}|{int(t)}|{title[:40]}"}
+
+        data: List[Dict[str, Any]] = []
+        used_ids = set()
+        if s.calendar:
+            for ev in self._relevant_events(now - RELEASE_LOOKBACK_SEC, now):
+                if ev["impact"] != "High":
+                    continue
+                t = float(ev["t"])
+                match = [i for i in data_heads if abs(i["t"] - t) <= RELEASE_MATCH_SEC]
+                if match:
+                    used_ids.update(i["id"] for i in match)
+                    bias = sum(float(self._rb(i) or 0) for i in match) / len(match)
+                else:
+                    near = [i for i in heads if i["t"] >= t - RELEASE_MATCH_SEC and i.get("bias")
+                            and i.get("impact") in ("high", "medium")]
+                    bias = (sum(float(i["bias"]) for i in near) / len(near)) if near else 0.0
+                data.append(out(t, event_title_de(ev["title"], ev["country"]), bias, "calendar", "data",
+                                bool(match)))
+        # Daten-Schlagzeilen ohne Kalendertermin: zeitlich gruppieren (±3 Min)
+        rest = sorted((i for i in data_heads if i["id"] not in used_ids and now - i["t"] < RELEASE_LOOKBACK_SEC),
+                      key=lambda i: i["t"])
+        group: List[Dict[str, Any]] = []
+        for item in rest + [None]:  # type: ignore[list-item]
+            if item is not None and group and item["t"] - group[0]["t"] <= RELEASE_MATCH_SEC:
+                group.append(item)
+                continue
+            if group:
+                bias = sum(float(self._rb(i) or 0) for i in group) / len(group)
+                data.append(out(group[0]["t"], _clean(group[0]["title"], 90), bias, "headline", "data", True))
+            group = [item] if item is not None else []
+        if data:
+            return max(data, key=lambda r: r["time"])
+        generic = [i for i in heads if i.get("impact") == "high" and now - i["t"] < RELEASE_LOOKBACK_SEC]
+        if generic:
+            i = max(generic, key=lambda x: x["t"])
+            return out(i["t"], _clean(i["title"], 90), float(i.get("bias") or 0), "headline", "headline", False)
+        return None
 
     @staticmethod
     def _event_reason(name: str, dt: float, after: float, word: str = "Pause") -> str:

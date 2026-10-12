@@ -71,6 +71,8 @@ EQUITY_POINTS = 8640        # 24 h, alle 10 s
 EQUITY_SEND_MAX = 720       # an die Oberfläche (ausgedünnt)
 LOG_LINES = 500
 DEFAULT_SESSION_RISK = 1.0   # % des Kapitals je Trade nach jedem Stop
+MIN_SESSION_RISK = 0.1       # v3: Einsatz je Trade 0,1 ... 100 % (über 10 % fragt die Oberfläche nach)
+MAX_SESSION_RISK = 100.0
 CLOSED_IN_SNAPSHOT = 50
 JOURNAL_MAX = 5000
 NEWS_STOP_EVENT_GAP_SEC = 30 * 60     # gleicher News-Stopp-Grund höchstens alle 30 min melden
@@ -629,9 +631,9 @@ class BotRuntime:
         try:
             value = float(str(pct).replace(",", "."))
         except (TypeError, ValueError):
-            raise ValueError("Einsatz je Trade: bitte eine Zahl zwischen 0,1 und 5 % wählen")
-        if not 0.1 <= value <= 5.0:
-            raise ValueError("Einsatz je Trade: erlaubt sind 0,1 bis 5 % des Kapitals")
+            raise ValueError("Einsatz je Trade: bitte eine Zahl zwischen 0,1 und 100 % wählen")
+        if not math.isfinite(value) or not MIN_SESSION_RISK <= value <= MAX_SESSION_RISK:
+            raise ValueError("Einsatz je Trade: erlaubt sind 0,1 bis 100 % des Kapitals")
         return round(value, 2)
 
     def set_session_risk(self, pct: Any) -> Dict[str, Any]:
@@ -647,9 +649,11 @@ class BotRuntime:
                 engine.cfg = dataclasses.replace(engine.cfg, risk_per_trade_pct=value)
             except Exception as exc:  # pragma: no cover
                 log.debug("Einsatz konnte nicht live gesetzt werden: %r", exc)
-        log.info("Einsatz je Trade: %s %% des Kapitals", _de(value, 1))
-        return {"ok": True, "message": f"Einsatz je Trade: {_de(value, 1)} % des Kapitals.",
-                "session_risk_pct": value}
+        log.info("Einsatz je Trade: %s %% des Kapitals", _de(value, 2 if value < 1 else 1))
+        msg = f"Einsatz je Trade: {_de(value, 2 if value < 1 else 1)} % des Kapitals."
+        if value > 10:
+            msg += " Achtung: Ein einziger Stop-Loss kann einen großen Teil des Kontos kosten."
+        return {"ok": True, "message": msg, "session_risk_pct": value}
 
     async def start(self, risk_pct: Any = None) -> Dict[str, Any]:
         assert self._lock is not None, "startup() zuerst aufrufen"
@@ -1603,6 +1607,8 @@ class BotRuntime:
             "min_score": _num(min_score, 3), "blocked": str(sc.blocked or ""),
             "cost": _num(sc.cost, 3), "w_breakout": _num(prof.w_breakout, 2),
             "w_reversion": _num(prof.w_reversion, 2),
+            "models": {str(m): {"long": _num(v[0], 3), "short": _num(v[1], 3)}
+                       for m, v in (getattr(sc, "models", None) or {}).items()},
         }
 
     def _positions_info(self, engine: Optional[ScalpingEngine]) -> List[Dict[str, Any]]:

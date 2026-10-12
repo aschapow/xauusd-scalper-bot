@@ -21,7 +21,12 @@ from __future__ import annotations
 #   * Positions-Management wie im Bot: Einstand, ATR-Trailing, Zeit-Stopp, Cooldown.
 #   * Dieselben Bausteine wie live: FeatureEngine, AdaptiveModel, Sitzungsprofile, TradeGovernor
 #     (inkl. Trendfilter, Bestätigung, Schattenhandel - der startet hier OHNE Vorwissen).
-#   * News können NICHT getestet werden (keine Nachrichten-Historie) - der News-Filter fehlt im Ergebnis.
+#   * News können NICHT getestet werden (keine Nachrichten-Historie) - der News-Filter fehlt im Ergebnis,
+#     ebenso die News-Methoden (News-Momentum, News-Fade); sie sind im Backtest immer aus.
+#   * v3-Varianten nutzen den Methoden-Kontext (Pullback, Asien-Range-Ausbruch, Ursachen-Logik inkl.
+#     "Nacht: nur Reversion/Pullback mit halbem Einsatz") und den Auto-Einsatz (halbes Kelly aus dem
+#     Schattenhandel, der hier ohne Vorwissen startet). v2-Varianten = nur Breakout/Reversion wie bisher.
+#     Yahoo-Zeitstempel sind UTC - Server-Versatz 0.
 #   * 5 Tage sind eine sehr kleine Stichprobe. Die Parameter wurden NICHT auf diese Daten optimiert;
 #     ein gutes oder schlechtes Ergebnis hier ist keine Garantie für die Zukunft.
 
@@ -40,7 +45,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from guard import CAUTION_LABELS, TradeGovernor, floor_volume, risk_lot
 from indicators import FeatureEngine
 from regime import PROFILES, session_key
-from signals import AdaptiveModel
+from signals import NEWS_MODELS, AdaptiveModel, methods_from_cfg
 
 try:
     from zoneinfo import ZoneInfo
@@ -153,6 +158,7 @@ class Position:
     time_stop: Optional[float]
     session: str
     check_bar: int
+    risk_pct: float = 0.0
 
 
 @dataclass
@@ -168,13 +174,16 @@ class Trade:
     r: float
     reason: str
     session: str
+    risk_pct: float = 0.0
 
 
 class Backtest:
     def __init__(self, name: str, cfg: Any, use_governor: bool, eurusd: float, balance: float,
-                 trade_from: float) -> None:
+                 trade_from: float, v3: bool = False) -> None:
         self.name = name
-        self.cfg = cfg
+        self.cfg = replace(cfg, method_news_momentum=False, method_news_fade=False) if v3 else cfg
+        cfg = self.cfg
+        self.v3 = bool(v3 and use_governor)
         self.eurusd = eurusd
         self.vpu = CONTRACT / eurusd               # EUR je 1.00 USD Bewegung und 1 Lot
         self.trade_from = trade_from
@@ -250,7 +259,10 @@ class Backtest:
                             self._close(now, self._sl_fill(bid, ask, gap=i == 0), "SL (SL+TP in einer Kerze)")
                     if self.pos is not None:
                         self._manage(now, bid, ask, gap=i == 0)
-                plan = self.model.evaluate(f, prof)
+                if self.v3 and self.gov is not None:
+                    plan = self.model.evaluate(f, prof, self.gov.context(now, None, self.features.tape, self.cfg))
+                else:
+                    plan = self.model.evaluate(f, prof)
                 if not f.ready or not prof.trade or now < self.trade_from:
                     if self.gov is not None:
                         self.gov.clear_candidate()
@@ -277,7 +289,10 @@ class Backtest:
                 if why:
                     self._block(why)
                     continue
-                self._open(d.plan, now, bid, ask, f, prof, d.risk_mult, idx, ticks[i + 1:], spread)
+                pct = float(self.cfg.risk_per_trade_pct)
+                if self.v3:
+                    pct, _ = self.gov.auto_risk(d.plan.model, pct, d.plan.weighted, d.min_score, self.cfg)
+                self._open(d.plan, now, bid, ask, f, prof, d.risk_mult, idx, ticks[i + 1:], spread, pct)
         if self.pos is not None and bars:
             last = bars[-1]
             bid, ask = quote(last[4], spread_for(session_key(datetime.fromtimestamp(last[0], timezone.utc))))
@@ -286,15 +301,16 @@ class Backtest:
 
     # --- Einstieg -------------------------------------------------------------------------
     def _open(self, plan: Any, now: float, bid: float, ask: float, f: Any, prof: Any, risk_mult: float,
-              idx: int, rest: List[Tuple[int, float]], spread_model: float) -> None:
+              idx: int, rest: List[Tuple[int, float]], spread_model: float, risk_pct: Optional[float] = None) -> None:
         cfg = self.cfg
+        pct = float(cfg.risk_per_trade_pct if risk_pct is None else risk_pct)
         spread = ask - bid
         sl_dist = max(plan.sl_dist, spread + 2 * POINT)          # wie bracket_prices (Broker-Mindestabstand)
         tp_dist = max(plan.tp_dist, 2 * POINT)
         margin_1lot = CONTRACT * ask / LEVERAGE / self.eurusd     # EUR
         margin_vol = max(VOL_MIN, floor_volume(self.balance * cfg.margin_usage / margin_1lot, VOL_STEP, VOL_MAX))
         if cfg.lot_mode == "risk":
-            vol = risk_lot(self.balance, cfg.risk_per_trade_pct, risk_mult, sl_dist, spread, self.vpu,
+            vol = risk_lot(self.balance, pct, risk_mult, sl_dist, spread, self.vpu,
                            VOL_MIN, VOL_STEP, VOL_MAX)
             if vol <= 0:
                 self._block("Risiko-Budget zu klein")
@@ -322,17 +338,20 @@ class Backtest:
         tp = round(entry + tp_dist if is_buy else entry - tp_dist, 2)
         r_dist = abs(entry - sl)
         atr = f.atr or r_dist
+        det = getattr(plan, "details", None) or {}
+        ts_min = float(det.get("time_stop_min") or prof.time_stop_min)
         self.pos = Position(
             side=plan.side, model=plan.model, entry=entry, sl=sl, tp=tp, volume=vol, r_dist=r_dist, opened=now,
             be_at=prof.be_r * r_dist if cfg.breakeven_enabled else None,
             trail_start=prof.trail_start_r * r_dist if cfg.trailing_enabled else None,
-            trail_dist=prof.trail_atr * atr, step=max(0.05 * atr, 2 * POINT),
-            time_stop=prof.time_stop_min * 60.0 if cfg.time_stop_enabled else None,
-            session=prof.key, check_bar=idx)
+            trail_dist=max(prof.trail_atr * atr, float(det.get("trail_min_r") or 0.0) * r_dist),
+            step=max(0.05 * atr, 2 * POINT),
+            time_stop=ts_min * 60.0 if cfg.time_stop_enabled else None,
+            session=prof.key, check_bar=idx, risk_pct=pct if cfg.lot_mode == "risk" else 0.0)
         self.features.reset_window()
         self.cooldown_until = now + cfg.cooldown_sec
         if self.gov is not None:
-            self.gov.on_trade_opened(now)
+            self.gov.on_trade_opened(now, plan=plan)
         if rest and self._both_hit(rest, spread_model):
             self._close(rest[0][0] / 1000.0, self._sl_fill(bid, ask, gap=False), "SL (SL+TP in einer Kerze)")
 
@@ -402,7 +421,7 @@ class Backtest:
         r = diff / p.r_dist if p.r_dist > 0 else 0.0
         self.balance += profit
         self.trades.append(Trade(p.side, p.model, p.opened, now, p.entry, exit_price, p.volume, profit, r,
-                                 reason, p.session))
+                                 reason, p.session, p.risk_pct))
         self.pos = None
         self.peak = max(self.peak, self.balance)
         dd = self.peak - self.balance
@@ -495,9 +514,30 @@ def print_details(bt: Backtest) -> None:
     if bt.blocks:
         top = ", ".join(f"{k} {v}" for k, v in bt.blocks.most_common(7))
         extra.append(f"    abgelehnt (Kerzen je Grund): {top}")
+    if bt.trades and len({t.model for t in bt.trades}) > 1 or bt.v3:
+        per: Dict[str, List[Trade]] = defaultdict(list)
+        for t in bt.trades:
+            per[t.model].append(t)
+        parts = []
+        for model, ts in sorted(per.items(), key=lambda kv: -len(kv[1])):
+            wins = sum(1 for t in ts if t.profit > 0)
+            avg_r = de(sum(t.r for t in ts) / len(ts), 2, sign=True)
+            parts.append(f"{model} {len(ts)} ({round(wins * 100 / len(ts))} % Treffer, Ø {avg_r} R, "
+                         f"{de(sum(t.profit for t in ts), 0, sign=True)} €)")
+        extra.append("    Trades je Methode: " + (" | ".join(parts) if parts else "keine"))
+        raised = [t for t in bt.trades if t.risk_pct > bt.cfg.risk_per_trade_pct + 1e-9]
+        if bt.v3 and bt.cfg.lot_mode == "risk":
+            top = f" (max. {de(max(t.risk_pct for t in raised), 1)} %)" if raised else ""
+            extra.append(f"    Auto-Einsatz: {len(raised)} von {len(bt.trades)} Trades über "
+                         f"{de(bt.cfg.risk_per_trade_pct, 1)} %{top}")
     if bt.gov is not None:
         parts = []
+        enabled = methods_from_cfg(bt.cfg)
+        models = [m for m in ("Breakout", "Reversion", "Pullback", "Range-Ausbruch")
+                  if m in enabled and (bt.v3 or m in ("Breakout", "Reversion"))]
         for x in bt.gov.quality():
+            if x["model"] not in models or x["model"] in NEWS_MODELS:
+                continue
             wr = "–" if x["winrate"] is None else f"{x['winrate'] * 100:.0f} %"
             parts.append(f"{x['model']}: {x['n']} Ergebnisse, Treffer {wr}, "
                          f"Ø {de(x['expectancy_r'], 2, sign=True)} R → {x['status']}")
@@ -521,18 +561,26 @@ def print_trades(bt: Backtest) -> None:
 # =============================================================================
 #  Varianten & CLI
 # =============================================================================
-def compare_variants(eurusd: float) -> List[Tuple[str, Any, bool]]:
+def compare_variants(eurusd: float) -> List[Tuple[str, Any, bool, bool]]:
+    """(Name, Config, Governor?, v3-Methoden?)"""
     from config import load_config
     with clean_env():
         base = load_config()
     old = replace(base, lot_mode="max", lot_max=True, margin_usage=0.90, daily_loss_limit=0.0,
                   daily_loss_limit_pct=0.0)
+    only = dict(method_breakout=False, method_reversion=False, method_pullback=False, method_range=False)
     return [
-        ("ALT (v1: Lot max 90 %, ohne Limit)", old, False),
-        ("ALT + 75-€-Tageslimit (v1-Standard)", replace(old, daily_loss_limit=75.0), False),
-        ("NEU normal (1 % Risiko)", replace(base, caution_level="normal"), True),
-        ("NEU vorsichtig (1 % Risiko)", replace(base, caution_level="vorsichtig"), True),
-        ("NEU sehr vorsichtig (1 % Risiko)", replace(base, caution_level="sehr_vorsichtig"), True),
+        ("ALT (v1: Lot max 90 %, ohne Limit)", old, False, False),
+        ("ALT + 75-€-Tageslimit (v1-Standard)", replace(old, daily_loss_limit=75.0), False, False),
+        ("v2 normal (Breakout+Reversion, 1 %)", replace(base, caution_level="normal"), True, False),
+        ("v2 vorsichtig (Breakout+Reversion, 1 %)", replace(base, caution_level="vorsichtig"), True, False),
+        ("v3 normal (alle Methoden, 1 % + Auto)", replace(base, caution_level="normal"), True, True),
+        ("v3 vorsichtig (alle Methoden, 1 % + Auto)", replace(base, caution_level="vorsichtig"), True, True),
+        ("v3 sehr vorsichtig (alle Methoden)", replace(base, caution_level="sehr_vorsichtig"), True, True),
+        ("v3 normal: nur Pullback", replace(base, caution_level="normal", **dict(only, method_pullback=True)),
+         True, True),
+        ("v3 normal: nur Range-Ausbruch", replace(base, caution_level="normal", **dict(only, method_range=True)),
+         True, True),
     ]
 
 
@@ -541,7 +589,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     src = ap.add_mutually_exclusive_group()
     src.add_argument("--data", type=Path, help="Yahoo-Chart-JSON (GC=F, interval=1m)")
     src.add_argument("--fetch", action="store_true", help="letzte 5 Tage GC=F von Yahoo laden")
-    ap.add_argument("--compare", action="store_true", help="ALT vs. NEU (normal/vorsichtig/sehr vorsichtig)")
+    ap.add_argument("--compare", action="store_true",
+                    help="ALT vs. v2 vs. v3 (Vorsichtsstufen, alle Methoden, einzelne neue Methoden)")
     ap.add_argument("--eurusd", type=float, default=1.12, help="EUR/USD-Kurs für die Umrechnung (Standard 1,12)")
     ap.add_argument("--balance", type=float, default=1500.0, help="Startkapital in EUR (Standard 1500)")
     ap.add_argument("--warmup-hours", type=float, default=16.0,
@@ -576,7 +625,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         label = (f"AKTUELL ({CAUTION_LABELS.get(cfg.caution_level, cfg.caution_level)}, "
                  f"Lot {cfg.lot_mode}{' ' + str(cfg.risk_per_trade_pct) + ' %' if cfg.lot_mode == 'risk' else ''})")
-        variants = [(label, cfg, True)]
+        variants = [(label, cfg, True, cfg.strategy_mode == "adaptive")]
 
     trade_from = bars[0][0] + args.warmup_hours * 3600.0
     t0 = datetime.fromtimestamp(bars[0][0], TZ)
@@ -587,7 +636,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"Handel ab {tf:%d.%m. %H:%M} ({args.warmup_hours:g} h Aufwärmphase) | Start {de(args.balance, 0)} € | "
           f"EUR/USD {de(args.eurusd, 3)} | Hebel 1:{LEVERAGE} | Spread {de(DAY_SPREAD)} Tag / {de(NIGHT_SPREAD)} Nacht")
     print()
-    runs = [Backtest(name, cfg, gov, args.eurusd, args.balance, trade_from).run(bars) for name, cfg, gov in variants]
+    runs = [Backtest(name, cfg, gov, args.eurusd, args.balance, trade_from, v3=v3).run(bars)
+            for name, cfg, gov, v3 in variants]
     print_table(runs)
     print_days(runs)
     print("\nDetails:")
@@ -598,7 +648,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             print_trades(bt)
     print("\nHinweise:")
     print("  * News (Kalender, FinancialJuice, Trump) lassen sich nicht zurücktesten (keine Historie) –")
-    print("    der News-Schutz ist in diesen Zahlen NICHT enthalten.")
+    print("    der News-Schutz ist in diesen Zahlen NICHT enthalten, die Methoden News-Momentum und")
+    print("    News-Fade sind NICHT rücktestbar und im Backtest ausgeschaltet.")
+    print("  * Asien-Range-Ausbruch: höchstens 1 Trade je Tag und Richtung – in wenigen Tagen kaum Aussagekraft.")
     print("  * Künstliche Ticks (6 je Minute), Futures- statt Broker-Kurs, fester Spread: Live-Ergebnisse weichen ab.")
     print("  * Sehr kleine Stichprobe (wenige Tage). Parameter wurden nicht auf diese Daten angepasst.")
     print("  * Der Schattenhandel startet hier ohne Vorwissen; live lernt er über Tage weiter.")
