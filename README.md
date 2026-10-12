@@ -96,8 +96,8 @@ finden). Tipp: Die App von dort ins Dock ziehen.
 | Kurs, Konto, Chart | Bid/Ask mit Spread, 15-Minuten-Chart mit Ein-/Ausstiegen und SL/TP-Linien (umschaltbar auf den Kontoverlauf), Equity groß, heutiger Gewinn/Verlust, Balance, offene Positionen, Trade-Journal mit Trefferquote und Profit-Faktor |
 | Schutz | Vorsichtsstufe, Risiko pro Trade in % und €, Trades pro Stunde/Tag gegen das Limit, Tagesverlust gegen das Limit, Verlustserie, „Pause bis …“, Trend M5/M15, letzte Entscheidung des Bots („Signal abgelehnt: gegen M15-Trend“) |
 | News | Ampel Normal / Vorsicht / Stopp mit Grund, Gold-Tendenz, nächste wichtige Termine mit Countdown, Schlagzeilen-Stream (FinancialJuice, Trump) mit Link, Status der Quellen |
-| Signal-Qualität | je Modell „lernt noch 3/8“ bzw. Trefferquote und Ø R im Schattenhandel, live ja/nein, aktuelle Signalstärke |
-| Einstellungen (**F2**) | Verbindung, Strategie, **Risiko & Geld** (Risiko pro Trade / feste Lots / max. Margin, Kapital-Untergrenze, Tagesverlust-Limit in % und €, Tagesziel, Spread-Grenzen), **Vorsicht & Qualität** (Vorsichtsstufe, Einzelwerte oder „Auto (Stufe)“, Trendfilter, Qualitätskontrolle), **News** (Quellen, Sperrzeiten), Positions-Management, App & Mac |
+| Methoden | je Methode Status (Live / Lernt 3/8 / Wartet / Gesperrt / Aus) mit kurzem Grund, Trefferquote und Ø R im Schattenhandel, News-Methoden mit News-Symbol, stärkstes aktuelles Signal gegen den Mindest-Score |
+| Einstellungen (**F2**) | Verbindung, Strategie, **Methoden** (jede Methode an/aus, „Bei News handeln“), **Risiko & Geld** (Risiko pro Trade / feste Lots / max. Margin, Auto-Einsatz und dessen Obergrenze, Kapital-Untergrenze, Tagesverlust-Limit in % und €, Tagesziel, Spread-Grenzen), **Vorsicht & Qualität** (Vorsichtsstufe, Einzelwerte oder „Auto (Stufe)“, Trendfilter, Qualitätskontrolle), **News** (Quellen, Sperrzeiten), Positions-Management, App & Mac |
 | App & Mac | Bot beim Öffnen starten, automatischer Neustart nach Absturz/Verbindungsverlust, Mac wach halten, **Deckel-Modus**, macOS-Mitteilungen (Trades, Schutz-Pausen, News-Stopps), Töne, Autostart beim Anmelden, Farbschema Schwarz/Weiß |
 | Export (**F3**) | alle abgeschlossenen Trades als CSV für Excel/Numbers |
 | Hilfe (**F1**) | alle Tasten und Anzeigen kurz erklärt |
@@ -192,7 +192,8 @@ Zwischen Signal und Order prüft `guard.py`, ob ein Trade wirklich passt. Die **
 | Schatten-Ergebnisse vor Live-Handel | aus | 8 | 12 |
 
 * **Schattenhandel:** Jedes Signal, das die Filter besteht, wird virtuell mit seinem SL/TP
-  verfolgt (`logs/shadow.jsonl`, im Simulator `logs/shadow_sim.jsonl`). Ein Modell handelt erst
+  verfolgt (`logs/shadow.jsonl`, im Simulator `logs/shadow_sim.jsonl`; je Methode die letzten 200
+  Ergebnisse, damit seltene News-Methoden nicht verdrängt werden). Ein Modell handelt erst
   echt, wenn genug Ergebnisse vorliegen, der Schnitt der letzten 20 positiv ist und die
   Trefferquote zum Chance/Risiko passt. Vorher zeigt die App „lernt noch (3/8)“ – je nach Markt
   kann das Stunden oder Tage dauern, und es kann auch dabei bleiben, wenn die Signale nichts taugen.
@@ -244,7 +245,9 @@ Mindest-Lot (der Bot lässt den Trade dann aus).
   der Signalstärke (voll ab Mindest-Score + 0,2). Nie unter deinem Einsatz, nie über
   max(deinem Einsatz, Obergrenze). Ohne Nachweis bleibt es bei deinem Einsatz. Grund steht im Log und im
   Schutz-Panel, z. B. „Einsatz 3,2 % (Kelly ½ aus 18 Schatten-Trades, 61 % Treffer)“.
-* Danach wirken News-Vorsicht (× 0,5) und der Methoden-Faktor (News-Methoden, Nacht: × 0,5), dann wie
+* Danach wirken der News-Faktor (Vorsicht × 0,5; im Stopp-Fenster nach einer Veröffentlichung, wo nur
+  News-Methoden handeln dürfen, ebenfalls × 0,5) und der Methoden-Faktor (News-Methoden, Nacht: × 0,5) –
+  ein News-Trade im Stopp-Fenster also mit einem Viertel des Einsatzes, ohne Stopp mit der Hälfte. Dann wie
   bisher Margin-Deckel (`MARGIN_USAGE`), Kapital-Untergrenze (`EQUITY_STOP`) und Mindest-Lot (nie
   aufrunden). Das Schutz-Panel zeigt, wenn die Margin den Einsatz begrenzt („Bei Hebel 1:100 begrenzt
   die Margin den Einsatz auf ca. 6 %“).

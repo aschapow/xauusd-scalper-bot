@@ -1027,14 +1027,25 @@ class ScalpingEngine:
         cap_pct, cap_note = self.risk_cap()
         auto_on = bool(getattr(self.cfg, "auto_risk", True)) and snap["lot_mode"] == "risk"
         base = snap["risk_pct"]
+        gov = self.governor
+        # letzter Bot-Einsatz nur, solange der Sitzungs-Einsatz seither nicht geändert wurde
+        fresh = (gov.last_risk_pct is not None and gov.last_risk_base is not None
+                 and abs(float(gov.last_risk_base) - base) < 1e-9)
+        if fresh:
+            last_pct, last_reason = round(float(gov.last_risk_pct), 2), gov.last_risk_reason
+        elif gov.last_risk_pct is not None:
+            last_pct, last_reason = base, (f"Einsatz geändert – Grund-Einsatz {de_pct(base)} % ab dem nächsten Trade"
+                                           + ("; Auto-Einsatz kann ihn bei nachgewiesener Stärke erhöhen"
+                                              if auto_on else ""))
+        else:
+            last_pct, last_reason = base, (
+                f"Noch kein Bot-Trade in dieser Sitzung – Grund-Einsatz {de_pct(base)} %"
+                + ("; Auto-Einsatz erhöht erst nach nachgewiesener Stärke im Schattenhandel" if auto_on else ""))
         snap["auto_risk"] = {
             "enabled": auto_on,
             "max_pct": float(getattr(self.cfg, "auto_risk_max_pct", 5.0) or 5.0),
-            "last_pct": (round(self.governor.last_risk_pct, 2) if self.governor.last_risk_pct is not None
-                         else base),
-            "last_reason": self.governor.last_risk_reason or (
-                f"Noch kein Bot-Trade in dieser Sitzung – Grund-Einsatz {de_pct(base)} %"
-                + ("; Auto-Einsatz erhöht erst nach nachgewiesener Stärke im Schattenhandel" if auto_on else "")),
+            "last_pct": last_pct,
+            "last_reason": last_reason,
         }
         snap["risk_cap_pct"] = cap_pct
         snap["risk_cap_note"] = cap_note

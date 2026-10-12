@@ -103,7 +103,8 @@ NEWS_BIAS_BLOCK = 0.5        # bei VORSICHT: keine Trades gegen |bias| >= 0.5
 SHADOW_WINDOW = 20           # Ø R / Trefferquote über die letzten N Schatten-Ergebnisse
 SHADOW_MIN_EXPECTANCY = 0.05
 SHADOW_WINRATE_MARGIN = 0.05
-SHADOW_KEEP = 200            # so viele Ergebnisse werden gespeichert
+SHADOW_KEEP = 200            # so viele Ergebnisse werden JE MODELL gespeichert (seltene News-Methoden
+                             # werden so nicht von häufigen Methoden aus dem Speicher verdrängt)
 SHADOW_DEFAULT_TIMEOUT_MIN = 20.0
 CAND_MAX_GAP_SEC = 10.0      # länger kein Tick -> Kandidat verfällt
 CAND_MAX_EXTRA_SEC = 15.0    # bestätigter Kandidat verfällt nach CONFIRM_SEC + 15 s
@@ -342,7 +343,8 @@ class ShadowBook:
     def __init__(self, path: Optional[Path] = None, keep: int = SHADOW_KEEP) -> None:
         self.path = Path(path) if path is not None else None
         self.keep = keep
-        self.records: Deque[Dict[str, Any]] = deque(maxlen=keep)
+        # alle Modelle zusammen, alt -> neu; je Modell höchstens `keep` Ergebnisse (siehe _trim)
+        self.records: Deque[Dict[str, Any]] = deque()
         self.open: Dict[str, ShadowTrade] = {}
         self._lines = 0
         self.load()
@@ -367,13 +369,31 @@ class ShadowBook:
                         self.records.append(rec)
         except OSError:
             pass
+        self._trim()
+
+    def _trim(self) -> None:
+        """Je Modell nur die letzten `keep` Ergebnisse behalten (Reihenfolge bleibt erhalten)."""
+        counts: Dict[str, int] = {}
+        for r in self.records:
+            counts[r["model"]] = counts.get(r["model"], 0) + 1
+        if all(n <= self.keep for n in counts.values()):
+            return
+        drop = {m: n - self.keep for m, n in counts.items() if n > self.keep}
+        kept: Deque[Dict[str, Any]] = deque()
+        for r in self.records:
+            m = r["model"]
+            if drop.get(m, 0) > 0:
+                drop[m] -= 1
+                continue
+            kept.append(r)
+        self.records = kept
 
     def _append(self, rec: Dict[str, Any]) -> None:
         if self.path is None:
             return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            if self._lines >= 2 * self.keep:
+            if self._lines >= 2 * max(self.keep, len(self.records)):
                 tmp = self.path.with_name(self.path.name + ".tmp")
                 with tmp.open("w", encoding="utf-8") as fh:
                     for r in self.records:
@@ -423,6 +443,7 @@ class ShadowBook:
             rec = {"ts": round(now, 3), "opened": round(st.opened, 3), "model": model, "side": st.side,
                    "r": round(r, 4), "rr": round(st.rr, 4), "exit": outcome, "session": st.session}
             self.records.append(rec)
+            self._trim()
             self._append(rec)
             done.append(rec)
         return done
@@ -483,6 +504,7 @@ class TradeGovernor:
         self.method_status: Dict[str, Dict[str, Any]] = {}   # vom Modell (signals.AdaptiveModel.status)
         self.last_risk_pct: Optional[float] = None
         self.last_risk_reason = ""
+        self.last_risk_base: Optional[float] = None    # Sitzungs-Einsatz, mit dem last_risk_pct gerechnet wurde
         self._news_seen: Any = None                   # letzte News-Bewertung (für den Methoden-Status)
         self._load_state()
 
@@ -771,7 +793,10 @@ class TradeGovernor:
                 self._set_last(d.reason, now)
                 return d
 
-        mult = 0.5 if self.news_trade_window(news, c.model, now) else self._risk_mult(news)
+        # News-Faktor: im STOPP-Fenster nach einer Veröffentlichung (nur News-Methoden) wie VORSICHT = 0,5;
+        # ohne STOPP gilt der normale News-Faktor (NORMAL 1,0 / VORSICHT 0,5) - der Methoden-Faktor kommt extra.
+        stopp = news is not None and str(getattr(news, "level", "") or "").upper() == "STOPP"
+        mult = 0.5 if stopp and self.news_trade_window(news, c.model, now) else self._risk_mult(news)
         try:
             factor = max(0.0, min(1.0, float(details.get("risk_factor", 1.0) or 1.0)))
         except (TypeError, ValueError):
@@ -862,6 +887,7 @@ class TradeGovernor:
             pct, reason, _ = auto_risk_pct(base_pct, self.model_r_values(model), live, need, score, min_score,
                                            enabled, float(getattr(cfg, "auto_risk_max_pct", 5.0) or 5.0))
         self.last_risk_pct, self.last_risk_reason = pct, f"{model}: {reason}"
+        self.last_risk_base = float(base_pct)
         return pct, reason
 
     def on_trade_closed(self, now: float, profit: float, r_multiple: Optional[float] = None,
