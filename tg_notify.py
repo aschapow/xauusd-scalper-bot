@@ -17,6 +17,10 @@ from __future__ import annotations
 # antwortet mit "Verbunden". Der Token bleibt lokal (settings.json, nur für dich lesbar) und
 # wird nie angezeigt oder geloggt.
 #
+# Antworten (nur lesen, keine Steuerung): /status (läuft der Bot? Konto, offene Trades, heute),
+# /heute (Tagesbilanz), /hilfe. Nachrichten aus fremden Chats werden ignoriert. Jeder Schritt
+# (Bot gefunden, verbunden, Fehler) steht im Protokoll der App ("Telegram: …").
+#
 # Netz: https://api.telegram.org (Bot-API, sendMessage/getUpdates). Ausfälle stören den Bot nie;
 # Nachrichten warten in einer kleinen Warteschlange (max. 50) und werden bei HTTP 429 verzögert.
 
@@ -39,9 +43,10 @@ log = logging.getLogger("telegram")
 
 API_URL = "https://api.telegram.org/bot{token}/{method}"
 TOKEN_RX = re.compile(r"^\d{5,12}:[A-Za-z0-9_-]{30,64}$")
-CHAT_RX = re.compile(r"^(?:-?\d{1,20}|@[A-Za-z][A-Za-z0-9_]{4,40})$")
+CHAT_RX = re.compile(r"^-?\d{1,20}$")   # nur numerische Chat-IDs (ein @Name funktioniert für Personen nicht)
 LOOP_SEC = 15.0
 HTTP_TIMEOUT_SEC = 12.0
+POLL_TIMEOUT_SEC = 25                    # Long-Polling getUpdates (Antworten fast sofort)
 QUEUE_MAX = 50
 ZONE_OF_SESSION = {"ASIA": "asia", "LONDON": "eu", "OVERLAP": "eu", "NY": "us"}
 ZONE_LABEL = {"asia": "Asien", "eu": "Europa (London)", "us": "USA (New York)"}
@@ -133,7 +138,8 @@ class TelegramNotifier:
                  account: Callable[[], Optional[Dict[str, Any]]], running: Callable[[], bool],
                  is_sim: Callable[[], bool], save_chat: Optional[Callable[[str], Any]] = None,
                  state_path: Optional[Path] = None,
-                 learning: Optional[Callable[[], List[str]]] = None) -> None:
+                 learning: Optional[Callable[[], List[str]]] = None,
+                 info: Optional[Callable[[], str]] = None) -> None:
         self._get_app = get_app
         self._trades = trades
         self._account = account
@@ -141,6 +147,12 @@ class TelegramNotifier:
         self._is_sim = is_sim
         self._save_chat = save_chat
         self._learning = learning
+        self._info = info
+        self._poll_task: Optional["asyncio.Task[Any]"] = None
+        self._chat_bad = False                     # gespeicherte Chat-ID funktioniert nicht -> neu erkennen
+        self._bot_name = ""
+        self._bot_token_seen = ""
+        self._log_keys: Dict[str, str] = {}
         self.state_path = state_path
         self._queue: Deque[Tuple[str, str]] = deque(maxlen=QUEUE_MAX)   # (Schlüssel, Text)
         self._wake: Optional[asyncio.Event] = None
@@ -151,7 +163,6 @@ class TelegramNotifier:
         self._zone_ran = False                     # Bot lief in der aktuellen Zone
         self._sent: Dict[str, float] = {}
         self._update_offset: Optional[int] = None
-        self._next_discover = 0.0
         self._retry_at = 0.0
         self.last_ok: Optional[float] = None
         self.last_error = ""
@@ -171,7 +182,7 @@ class TelegramNotifier:
 
     def chat_id(self) -> str:
         c = str(self._app().get("telegram_chat_id") or "").strip()
-        return c if CHAT_RX.match(c) else ""
+        return c if CHAT_RX.match(c) and not self._chat_bad else ""
 
     def enabled(self) -> bool:
         return bool(self._app().get("telegram_enabled")) and bool(self.token())
@@ -191,16 +202,24 @@ class TelegramNotifier:
         if bool(app.get("telegram_enabled")):
             if not token_set:
                 state = "Token fehlt"
-            elif not self.token():
+            elif not self.token() or "Token" in self.last_error:
                 state = "Token ungültig"
             elif not self.chat_id():
-                state = "wartet auf deine erste Nachricht an den Bot"
+                state = (f"wartet auf deine erste Nachricht an @{self._bot_name}" if self._bot_name
+                         else "wartet auf deine erste Nachricht an den Bot")
             elif self.last_error:
                 state = "Fehler"
             else:
                 state = "verbunden"
         return {"enabled": bool(app.get("telegram_enabled")), "state": state, "error": self.last_error,
-                "last_ok": self.last_ok, "queued": len(self._queue)}
+                "last_ok": self.last_ok, "queued": len(self._queue), "bot": self._bot_name}
+
+    def _log_once(self, key: str, text: str, level: int = logging.INFO) -> None:
+        """Zustandswechsel einmal ins Protokoll schreiben (nie den Token)."""
+        if self._log_keys.get(key) == text:
+            return
+        self._log_keys[key] = text
+        log.log(level, "Telegram: %s", text)
 
     # ------------------------------------------------------------------ Zustand (gesendete Berichte)
     def _load_state(self) -> None:
@@ -242,8 +261,13 @@ class TelegramNotifier:
         self._zone = zone_of(time.time())
         self._zone_ran = bool(self._safe(self._running, False))
         self._task = asyncio.ensure_future(self._loop())
+        self._poll_task = asyncio.ensure_future(self._updates_loop())
 
     async def stop(self) -> None:
+        poll, self._poll_task = self._poll_task, None
+        if poll is not None:
+            poll.cancel()
+            await asyncio.gather(poll, return_exceptions=True)
         task, self._task = self._task, None
         if task is not None:
             if self.ready() and self._queue:
@@ -285,9 +309,6 @@ class TelegramNotifier:
 
     async def _tick(self) -> None:
         now = time.time()
-        if self.enabled() and not self.chat_id() and now >= self._next_discover:
-            self._next_discover = now + 20.0
-            await self._discover_chat()
         if self._safe(self._running, False):
             self._zone_ran = True
         zone = zone_of(now)
@@ -509,7 +530,8 @@ class TelegramNotifier:
                                               headers={"User-Agent": "GoldScalper/4.0 (+demo bot)"})
         return self._session
 
-    async def _call(self, method: str, payload: Dict[str, Any], token: Optional[str] = None) -> Dict[str, Any]:
+    async def _call(self, method: str, payload: Dict[str, Any], token: Optional[str] = None,
+                    timeout: Optional[float] = None) -> Dict[str, Any]:
         """Bot-API-Aufruf. Rückgabe = JSON-Antwort; Fehlertext ohne Token."""
         token = token or self.token()
         if not token:
@@ -519,6 +541,9 @@ class TelegramNotifier:
             kw: Dict[str, Any] = {"json": payload}
             if self._ssl is not None:
                 kw["ssl"] = self._ssl
+            if timeout is not None:
+                import aiohttp
+                kw["timeout"] = aiohttp.ClientTimeout(total=timeout, connect=HTTP_TIMEOUT_SEC)
             async with session.post(API_URL.format(token=token, method=method), **kw) as resp:
                 try:
                     data = await resp.json(content_type=None)
@@ -531,7 +556,9 @@ class TelegramNotifier:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            return {"ok": False, "description": f"Telegram nicht erreichbar ({type(exc).__name__})"}
+            name = type(exc).__name__
+            hint = " – Zertifikat/Internet prüfen" if "SSL" in name or "Certificate" in name else ""
+            return {"ok": False, "description": f"Telegram nicht erreichbar ({name}){hint}"}
 
     async def send_text(self, text: str, chat_id: Optional[str] = None) -> Tuple[bool, str]:
         chat = chat_id or self.chat_id()
@@ -541,6 +568,7 @@ class TelegramNotifier:
                                                 "disable_web_page_preview": True})
         if data.get("ok"):
             self.last_ok, self.last_error = time.time(), ""
+            self._log_keys.pop("send", None)
             return True, ""
         desc = str(data.get("description") or "unbekannter Fehler")[:160]
         if data.get("http_status") == 429:
@@ -549,10 +577,15 @@ class TelegramNotifier:
         elif data.get("http_status") in (401, 404):
             desc = "Bot-Token ungültig (bitte neu aus @BotFather kopieren)"
         elif data.get("http_status") == 400 and "chat not found" in desc.lower():
-            desc = "Chat nicht gefunden – schreib deinem Bot zuerst eine Nachricht"
+            desc = "Chat nicht gefunden – schreib deinem Bot in Telegram einmal „Hallo“"
+            if not chat_id:
+                self._chat_bad = True              # gespeicherte Chat-ID taugt nicht -> neu erkennen
         elif data.get("http_status") == 403:
-            desc = "Der Bot wurde in Telegram blockiert oder gestoppt"
+            desc = "Der Bot wurde in Telegram blockiert oder gestoppt – im Chat mit dem Bot auf „Starten“ tippen"
+            if not chat_id:
+                self._chat_bad = True
         self.last_error = desc
+        self._log_once("send", desc, logging.WARNING)
         return False, desc
 
     async def _flush(self) -> None:
@@ -565,53 +598,157 @@ class TelegramNotifier:
                 continue
             if self._retry_at > time.time():
                 return                              # 429: später erneut
-            log.warning("Telegram: Nachricht nicht gesendet – %s", err)
+            self._log_once("send", f"Nachricht nicht gesendet – {err}", logging.WARNING)
             self._queue.popleft()                   # dauerhafter Fehler: nicht endlos wiederholen
             return
 
-    async def _discover_chat(self) -> None:
-        """Chat-ID automatisch erkennen: erste private Nachricht an den Bot."""
-        payload: Dict[str, Any] = {"timeout": 0, "allowed_updates": ["message"]}
-        if self._update_offset is not None:
-            payload["offset"] = self._update_offset
-        data = await self._call("getUpdates", payload)
+    async def _updates_loop(self) -> None:
+        """Long-Polling (getUpdates): Chat automatisch erkennen und auf /status, /heute, /hilfe antworten."""
+        backoff = 2.0
+        while True:
+            try:
+                if not bool(self._app().get("telegram_enabled")):
+                    self._log_keys.clear()
+                    await asyncio.sleep(5.0)
+                    continue
+                token = self.token()
+                if not token:
+                    raw = str(self._app().get("telegram_token") or "").strip()
+                    self._log_once("token", "Bot-Token ungültig – bitte den kompletten Token aus @BotFather kopieren "
+                                            "(Form 123456789:AA…)" if raw else "Bot-Token fehlt (Einstellungen → "
+                                            "Telegram)", logging.WARNING)
+                    await asyncio.sleep(5.0)
+                    continue
+                if token != self._bot_token_seen:
+                    if not await self._check_bot(token):
+                        await asyncio.sleep(30.0)
+                        continue
+                ok = await self._poll_once(token)
+                backoff = 2.0 if ok else min(60.0, backoff * 2.0)
+                if not ok:
+                    await asyncio.sleep(backoff)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # pragma: no cover - Sicherheitsnetz
+                log.debug("Telegram-Abfrage: %r", exc)
+                await asyncio.sleep(backoff)
+
+    async def _check_bot(self, token: str) -> bool:
+        data = await self._call("getMe", {}, token=token)
         if not data.get("ok"):
             if data.get("http_status") in (401, 404):
                 self.last_error = "Bot-Token ungültig (bitte neu aus @BotFather kopieren)"
-            elif data.get("http_status") == 409:
-                self.last_error = "Der Bot ist mit einem Webhook verbunden – Chat-ID bitte von Hand eintragen"
-            return
-        found = None
+            else:
+                self.last_error = str(data.get("description") or "Telegram nicht erreichbar")[:160]
+            self._log_once("token", self.last_error, logging.WARNING)
+            return False
+        self._bot_token_seen = token
+        self._bot_name = str((data.get("result") or {}).get("username") or "")
+        self._update_offset = None
+        self.last_error = ""
+        self._log_keys.pop("token", None)
+        if self.chat_id():
+            self._log_once("state", f"verbunden mit Bot @{self._bot_name}")
+        else:
+            self._log_once("state", f"Bot @{self._bot_name} gefunden – schreib ihm in Telegram einmal „Hallo“ "
+                                    "(bzw. tippe auf „Starten“)")
+        return True
+
+    async def _poll_once(self, token: str) -> bool:
+        payload: Dict[str, Any] = {"timeout": POLL_TIMEOUT_SEC, "allowed_updates": ["message"]}
+        if self._update_offset is not None:
+            payload["offset"] = self._update_offset
+        data = await self._call("getUpdates", payload, token=token, timeout=POLL_TIMEOUT_SEC + 15.0)
+        if not data.get("ok"):
+            status = data.get("http_status")
+            desc = str(data.get("description") or "")
+            if status in (401, 404):
+                self._bot_token_seen = ""
+                self.last_error = "Bot-Token ungültig (bitte neu aus @BotFather kopieren)"
+                self._log_once("poll", self.last_error, logging.WARNING)
+            elif status == 409:
+                if "webhook" in desc.lower():
+                    await self._call("deleteWebhook", {}, token=token)
+                    self._log_once("poll", "Webhook des Bots entfernt (die App liest die Nachrichten selbst)")
+                else:
+                    self._log_once("poll", "ein anderes Programm liest die Nachrichten dieses Bots (läuft die App "
+                                           "zweimal?) – bitte nur eine Gold-Scalper-App laufen lassen", logging.WARNING)
+            else:
+                self._log_once("poll", desc[:160] or "Telegram nicht erreichbar", logging.WARNING)
+            return False
+        self._log_keys.pop("poll", None)
         for upd in data.get("result") or []:
             if not isinstance(upd, dict):
                 continue
             uid = upd.get("update_id")
             if isinstance(uid, int):
                 self._update_offset = uid + 1
-            chat = ((upd.get("message") or {}).get("chat") or {})
-            if chat.get("type") == "private" and isinstance(chat.get("id"), int):
-                found = str(chat["id"])
-        if found is None:
+            msg = upd.get("message") or {}
+            chat = msg.get("chat") or {}
+            if not isinstance(chat.get("id"), int):
+                continue
+            await self._on_message(str(chat["id"]), str(chat.get("type") or ""), str(msg.get("text") or ""))
+        return True
+
+    async def _on_message(self, chat: str, ctype: str, text: str) -> None:
+        current = self.chat_id()
+        if not current:
+            if ctype not in ("private", "group", "supergroup"):
+                return
+            self._chat_bad = False
+            if self._save_chat is not None:
+                try:
+                    res = self._save_chat(chat)
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception as exc:
+                    self._log_once("save", f"Chat-ID konnte nicht gespeichert werden ({type(exc).__name__})",
+                                   logging.WARNING)
+                    return
+            self._log_once("state", f"verbunden – dein Chat wurde erkannt (Bot @{self._bot_name})")
+            await self.send_text("✅ <b>Gold Scalper ist verbunden.</b>\nDu bekommst hier Gewinn/Verlust je Trade, "
+                                 "einen Bericht je Handelszone (Asien, Europa, USA) und den Tagesbericht.\n\n"
+                                 + self._help_text(), chat_id=chat)
             return
-        if self._update_offset is not None:
-            await self._call("getUpdates", {"offset": self._update_offset, "timeout": 0})
-        ok, err = await self.send_text("✅ <b>Gold Scalper ist verbunden.</b>\nDu bekommst hier Gewinn/Verlust je Trade, "
-                                       "einen Bericht je Handelszone (Asien, Europa, USA) und den Tagesbericht.",
-                                       chat_id=found)
-        if ok and self._save_chat is not None:
-            try:
-                res = self._save_chat(found)
-                if asyncio.iscoroutine(res):
-                    await res
-                log.info("Telegram verbunden (Chat erkannt)")
-            except Exception as exc:
-                log.warning("Telegram: Chat-ID konnte nicht gespeichert werden: %r", exc)
+        if chat != current:
+            self._log_once("foreign", "Nachricht aus einem fremden Chat ignoriert")
+            return
+        await self.send_text(self._answer(text), chat_id=chat)
+
+    @staticmethod
+    def _help_text() -> str:
+        return ("Das kannst du mir schreiben:\n/status – läuft der Bot? Konto, offene Trades, heute\n"
+                "/heute – Tagesbilanz\n/hilfe – diese Übersicht\n"
+                "<i>Steuern (Start/Stopp/Trades) geht aus Sicherheitsgründen nur in der App.</i>")
+
+    def _answer(self, text: str) -> str:
+        cmd = (text or "").strip().lower().split("@")[0]
+        if cmd in ("/status", "status", "/s"):
+            info = self._safe(self._info, "") if self._info is not None else ""
+            return self._sim_tag() + ("📊 <b>Status</b>\n" + html.escape(str(info)) if info else "Status gerade nicht verfügbar.")
+        if cmd in ("/heute", "heute", "/today", "/h"):
+            trades = self._day_trades(date.today())
+            st = summarize(trades)
+            cur = str((trades[0].get("currency") if trades else "") or self._cur())
+            if not trades:
+                return self._sim_tag() + "📅 Heute noch keine abgeschlossenen Trades."
+            return self._sim_tag() + "\n".join(["📅 <b>Heute bisher</b>", self._result_line(st, cur)]
+                                                + self._detail_lines(st, cur))
+        if cmd in ("/start", "start", "hallo", "hi", "hey", "moin", "servus"):
+            return "👋 Hallo! Ich bin mit deinem Gold Scalper verbunden.\n\n" + self._help_text()
+        return self._help_text()
 
     async def send_test(self) -> Tuple[bool, str]:
         if not self.token():
             return False, "Telegram: Bot-Token fehlt oder ist ungültig"
         if not self.chat_id():
-            return True, ("Telegram: Token gespeichert – schreib deinem Bot jetzt in Telegram einmal „Hallo“, "
-                          "die App verbindet sich dann automatisch")
+            data = await self._call("getMe", {})
+            if not data.get("ok"):
+                if data.get("http_status") in (401, 404):
+                    return False, "Telegram: Bot-Token ungültig – bitte den kompletten Token aus @BotFather kopieren"
+                return False, f"Telegram: {str(data.get('description') or 'nicht erreichbar')[:160]}"
+            name = str((data.get("result") or {}).get("username") or "")
+            return True, (f"Telegram: Bot @{name} gefunden – öffne ihn in Telegram, tippe auf „Starten“ bzw. schreib "
+                          "„Hallo“; die App antwortet dann mit „Verbunden“")
         ok, err = await self.send_text("🔔 Testnachricht vom Gold Scalper – Telegram ist eingerichtet.")
         return ok, ("Telegram: Testnachricht gesendet" if ok else f"Telegram: {err}")

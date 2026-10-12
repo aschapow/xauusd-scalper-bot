@@ -302,7 +302,7 @@ class BotRuntime:
                                          running=lambda: bool(self._want_running),
                                          is_sim=lambda: self._journal_key() == "sim", save_chat=self._tg_save_chat,
                                          state_path=self.data_dir / "telegram_state.json",
-                                         learning=self._learning_lines)
+                                         learning=self._learning_lines, info=self._tg_status_text)
         self._learn_last: Optional[Dict[str, Any]] = None     # letzter Lern-Stand (auch bei gestopptem Bot)
         self.ai: Any = None
         if AICoach is not None:
@@ -805,6 +805,32 @@ class BotRuntime:
                 raise
             except Exception as exc:  # pragma: no cover - darf nie sterben
                 log.debug("KI-Tagesanalyse: %r", exc)
+
+    def _tg_status_text(self) -> str:
+        """Kurzstatus für die Telegram-Antwort auf /status (ohne Kontonummer)."""
+        snap = self.snapshot()
+        lines = [f"Bot: {snap.get('status_text') or snap.get('status') or '—'}"
+                 + (" (Simulation)" if snap.get("backend") == "sim" else "")]
+        acc = snap.get("account") or {}
+        cur = str(acc.get("currency") or "")
+        if acc.get("equity") is not None:
+            lines.append(f"Konto: {_de(acc.get('equity'), 2)} {cur} (Balance {_de(acc.get('balance'), 2)} {cur})")
+        tick = snap.get("tick") or {}
+        if tick.get("bid") is not None:
+            lines.append(f"Gold: {_de(tick.get('bid'), self._digits())}")
+        pos = [p for p in (snap.get("positions") or []) if p.get("bot")]
+        if pos:
+            for p in pos[:3]:
+                lines.append(f"Offen: {'KAUF' if p.get('side') == 'BUY' else 'VERKAUF'} {p.get('model') or ''} "
+                             f"{_de(p.get('volume'), 2)} Lot, {_de(p.get('profit'), 2, sign=True)} {cur}")
+        else:
+            lines.append("Offen: keine Position")
+        today = self._journal().today_sum()
+        lines.append(f"Heute: {_de(today, 2, sign=True)} {cur}".rstrip())
+        news = snap.get("news") or {}
+        if news.get("level"):
+            lines.append(f"News: {news.get('level')}" + (f" – {news.get('reason')}" if news.get("reason") else ""))
+        return "\n".join(lines)
 
     async def _tg_save_chat(self, chat_id: str) -> None:
         """Automatisch erkannte Telegram-Chat-ID dauerhaft speichern."""

@@ -513,8 +513,8 @@ SCHEMA: List[Dict[str, Any]] = [
            "Leer lassen = bisherigen Token behalten.",
            "password", "", scope="app", enabled_if={"key": "telegram_enabled", "value": True}),
     _field("telegram_chat_id", "Telegram", "Chat-ID",
-           "Wird automatisch eingetragen, sobald du deinem Bot geschrieben hast. Nur ändern, wenn du weißt, "
-           "was du tust.",
+           "Leer lassen – wird automatisch eingetragen, sobald du deinem Bot in Telegram „Hallo“ schreibst (bzw. "
+           "„Starten“ tippst). Kein @Name und keine Telefonnummer eintragen.",
            "text", "", scope="app", enabled_if={"key": "telegram_enabled", "value": True}),
     _field("telegram_trades", "Telegram", "Jeder geschlossene Trade",
            "Nachricht mit +/− je Trade, Methode und Stand „heute“.",
@@ -677,8 +677,9 @@ def _coerce(field: Dict[str, Any], value: Any, check_range: bool = True) -> Any:
         text = str(value if value is not None else "").strip()[:200]
         if field["key"] == "MT5_LOGIN" and text and (not text.isdigit() or not 3 <= len(text) <= 15):
             raise ValueError(f"„{label}“: bitte nur die Kontonummer (Ziffern) eingeben")
-        if field["key"] == "telegram_chat_id" and text and not re.match(r"^(?:-?\d{1,20}|@[A-Za-z][A-Za-z0-9_]{4,40})$", text):
-            raise ValueError(f"„{label}“: bitte nur die Zahl (z. B. 123456789) eingeben")
+        if field["key"] == "telegram_chat_id" and text and not re.match(r"^-?\d{1,20}$", text):
+            raise ValueError(f"„{label}“: bitte leer lassen (wird automatisch erkannt) oder nur die Zahl eingeben – "
+                             "kein @Name, keine Telefonnummer")
         if field["key"] == "MT5_SERVER" and any(c in text for c in "\"'\\\n"):
             raise ValueError(f"„{label}“: ungültiger Servername")
         return text
