@@ -465,6 +465,16 @@ COPY_EOF
     fix_shell_aliases "$PY" "$OLD_DIR" "$PROJECT_DIR"
 fi
 
+# Läuft noch eine ältere Version der App aus diesem Ordner? Dann beenden, sonst zeigt das
+# Fenster nach dem Update weiter den alten Stand (der Server hält den alten Code im Speicher).
+if [ -n "$(procs_in_dir "$PROJECT_DIR")" ]; then
+    if stop_servers_in "$PROJECT_DIR"; then
+        green "OK: Laufende alte Version beendet - nach der Installation die App neu öffnen."
+    else
+        yellow "Hinweis: Die laufende App konnte nicht beendet werden - bitte in der App 'App beenden' wählen."
+    fi
+fi
+
 # =============================================================================
 step "1/5  Python-Umgebung prüfen"
 if [ ! -x "$PY" ]; then
