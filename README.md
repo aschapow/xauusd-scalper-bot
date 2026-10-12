@@ -12,9 +12,24 @@ Desktop-App und Text-Dashboard.
 > Vorteil**; die neue Positionsgröße hat den Verlust pro Stop-Loss aber von mehreren hundert auf
 > ca. 10–15 € begrenzt. Scalping-Ergebnisse hängen stark von Spread, Slippage und Broker-Ausführung ab.
 
+## Neu in Version 4 – genaue News-Pausen, 14 Methoden, Telegram
+
+* **News-Pause je nach Schwere der Meldung** statt pauschal 15 Minuten: Jede wichtige Schlagzeile bekommt
+  einen Schweregrad 0–10 und daraus eine eigene Pausenlänge (z. B. Huthi-Angriff auf einen Tanker 2 Min,
+  Raketen Iran → Israel 4 Min, Angriff Russland → Deutschland 10 Min, Kriegserklärung zwischen
+  Großmächten 51 Min). Viele Schlagzeilen kurz hintereinander: nur noch 2–3 Min. Kalendertermine je nach
+  Bedeutung (CPI/NFP/Fed voll, weniger wichtige kürzer). Die Liste zeigt bei jeder Meldung „Pause x Min“.
+* **Acht neue Methoden** (zusammen 14): Liquiditäts-Sweep, Squeeze-Ausbruch, Trend-Dip (RSI-2),
+  Sitzungs-Mittel, NY-Eröffnung, Marken-Abpraller, Inside-Bar (M5), RSI-Divergenz – plus **Konsens**:
+  Zeigen mehrere Methoden in dieselbe Richtung, steigt der Score, Gegen-Signale senken ihn.
+* **Dashboard**: News-Liste etwa doppelt so hoch, Methoden-Leiste kompakt mit **Auslöser**-Zeile
+  (welche Methode den offenen/letzten Trade ausgelöst hat, warum, wer zugestimmt hat).
+* **Telegram** aufs Handy: +/− je Trade, Bericht je Handelszone (Asien, Europa, USA) und Tagesbericht –
+  siehe [Telegram](#telegram).
+
 ## Neu in Version 3 – mehr Methoden, Einsatz bis 100 %
 
-* **Sechs Handelsmethoden**, ausgewählt nach Ursache (Tageszeit, Nachrichtenlage, Veröffentlichung):
+* **Sechs Handelsmethoden** (v4: 14), ausgewählt nach Ursache (Tageszeit, Nachrichtenlage, Veröffentlichung):
   Ausbruch, Rückkehr zum Mittelwert, **Pullback im Trend**, **Asien-Range-Ausbruch** (London-Eröffnung),
   **News-Momentum** und **News-Fade** – Details unter [Methoden](#methoden-v3). Jede Methode muss sich
   einzeln im Schattenhandel bewähren; das Dashboard zeigt je Methode, warum sie gerade aktiv oder
@@ -218,6 +233,18 @@ begründete Startwerte – **nicht** auf historische Daten optimiert.
 | Asien-Range-Ausbruch | 07–10 Uhr London | Schlusskurs über/unter der Spanne 00–07 Uhr London (+0,1 ATR), bestätigt durch 2 Schlusskurse oder Retest; max. 1 Trade je Tag und Richtung | Range-Mitte / 1–1,5 × Range-Höhe |
 | News-Momentum | 2–20 Min nach wichtigen US-Daten | Ausbruch aus der Spanne der ersten 2 Min **in Richtung der Überraschung** (Ist vs. Prognose aus FinancialJuice) mit mom_z ≥ 1,5 | ≥ 1,5 ATR, hinter der Spannen-Mitte / 2 × SL, halber Einsatz |
 | News-Fade | bis 15 Min nach wichtiger Meldung | Bewegung > 2,5 ATR in 3 Min, dann Erschöpfung → Gegenposition; nie gegen News-Tendenz ≥ 0,6 | Extrem + 0,3 ATR / 38–50 % Rücklauf, halber Einsatz |
+| Liquiditäts-Sweep (v4) | Tag, nachts halber Einsatz; nie gegen M15 | kurzer Stich (0,05–1,5 ATR) unter Vortags-/Asien-/60-Min-Tief (über Hoch), Schlusskurs zurück, Bestätigungs-Kerze | hinter der Spitze, ≥ 1,5 ATR / ≥ MIN_RR × SL, genug Platz bis zur Gegenseite |
+| Squeeze-Ausbruch (v4) | Tag | ≥ 10 von 15 Minuten Bollinger enger als Keltner, Ausbruch aus der Ruhe-Spanne mit mom_z ≥ 1 | Spannen-Mitte / ≥ 1,5 × Spannenhöhe |
+| Trend-Dip (v4) | M5 **und** M15 gleich | RSI(2) < 10 (> 90), Bestätigungs-Kerze in Trendrichtung | hinter dem Dip, ≥ 1,5 ATR / ≥ MIN_RR × SL |
+| Sitzungs-Mittel (v4) | ruhige Phasen, nie gegen M15 | > 2 Standardabw. vom Durchschnittskurs der Sitzung (TWAP ab 00 UTC / 07 London / 08 NY), Bestätigungs-Kerze | ≥ 1,5 ATR / 80 % des Wegs zum Mittel |
+| NY-Eröffnung (v4) | 09:45–11:30 New York | Schlusskurs außerhalb der Spanne 09:30–09:45 NY, mom_z ≥ 0,5; 1× je Tag und Richtung | Spannen-Mitte / ≥ Spannenhöhe |
+| Marken-Abpraller (v4) | alle Sitzungen, nie gegen M15 | Kerze mit langem Docht an runder 5-USD-Marke oder Vortags-Pivot (PP/R1/S1), danach Bestätigungs-Kerze | hinter dem Docht, ≥ 1,5 ATR / ≥ MIN_RR × SL |
+| Inside-Bar (v4) | Tag, M5 **und** M15 gleich | M5-Kerze innerhalb der vorherigen, Ausbruch in Trendrichtung (bis 10 Min danach) | unter/über der Inside-Bar / ≥ Mutterkerze |
+| RSI-Divergenz (v4) | nie gegen M15 | neues Tief/Hoch mit schwächerem RSI(14) (≥ 5 Punkte), Bestätigungs-Kerze | hinter dem Extrem, ≥ 1,5 ATR / ≥ 1,5 ATR |
+
+**Konsens (v4):** Haben mehrere Methoden gleichzeitig ein Signal in dieselbe Richtung, steigt der Score des
+besten um 0,04 je zustimmender Methode (max. +0,12); Gegen-Signale senken ihn um 0,06 (max. −0,12).
+Die Auslöser-Zeile im Dashboard nennt die zustimmenden Methoden.
 
 **Ursachen-Logik:** Normalmarkt → Ausbruch/Rückkehr/Pullback/Range nach Sitzung. **News-Fenster**
 (bis 20 Min nach wichtigen US-Daten, `NEWS_TRADING=true`) → nur die News-Methoden; sie dürfen dann
@@ -262,9 +289,17 @@ Daten bleiben in `logs/news_cache.json`):
 
 | Quelle | Abruf | Wirkung |
 |---|---|---|
-| Wirtschaftskalender (ForexFactory-Export, `nfs.faireconomy.media`) | alle 15 min | wichtiger US-Termin: **Stopp** 15 min vorher bis 30 min danach, Bot-Positionen 2 min vorher schließen; mittlerer Termin: Vorsicht ±10 min |
-| FinancialJuice-Schlagzeilen (RSS) | jede Minute | wichtige Schlagzeile < 10 min: Vorsicht; Eilmeldung/Krieg/Angriff oder mehrere wichtige kurz hintereinander: Stopp 15 min |
-| Trump-Posts (`trumpstruth.org`, Archiv-Spiegel von Truth Social) | alle 2 min | Post < 20 min: Vorsicht; mit Markt-Stichwort (Zölle, Fed, China, Gold, Dollar, Krieg, Iran, Russland, Öl, Sanktionen): Stopp 20 min |
+| Wirtschaftskalender (ForexFactory-Export, `nfs.faireconomy.media`) | alle 15 min | wichtiger US-Termin: **Stopp** je nach Bedeutung – CPI/NFP/Fed-Zins 15 min vorher bis 30 min danach, PCE/BIP/Einzelhandel/ISM … 10/15 min, übrige 5/10 min; Bot-Positionen 2 min vorher schließen (nicht bei den übrigen); mittlerer Termin: Vorsicht ±10 min |
+| FinancialJuice-Schlagzeilen (RSS) | jede Minute | wichtige Schlagzeile < 10 min: Vorsicht; **Stopp je nach Schwere** (2–60 min, siehe unten); mehrere wichtige kurz hintereinander: Stopp 2 min (ab 4 Meldungen 3 min) |
+| Trump-Posts (`trumpstruth.org`, Archiv-Spiegel von Truth Social) | alle 2 min | Post < 20 min: Vorsicht; mit Markt-Stichwort (Zölle, Fed, China, Gold, Dollar, Krieg, Iran, Russland, Öl, Sanktionen): kurzer Stopp je nach Inhalt (meist 2–7 min) |
+
+**Schweregrad einer Schlagzeile** (`news.headline_severity`): Grundwert nach Art der Meldung (Atomwaffen 9,
+Kriegserklärung/Bündnisfall 8, Invasion 6,5, Fed-Notfall/US-Zahlungsausfall 6, Krieg 4,5, Angriff/Rakete 3,
+Drohne/Explosion 2,5, Eilmeldung 2), Zuschlag für die Beteiligten (zwei Großmächte gegeneinander +3,
+Großmacht gegen Regionalmacht +1,5, laufende Konflikte wie Russland–Ukraine −1), für Verschärfung
+(massiv, Vergeltung, Mobilmachung …) und wenn weitere Meldungen nachkommen; Abschläge für Nebenziele
+(Tanker, Schiff, Pipeline), kleine Akteure (Huthi, Miliz), „abgefangen/keine Opfer“, bloße Drohungen und
+Entspannung. Pause = 2 × 1,5^(Schwere − 2) Minuten (Schwere 2 → 2 min, 4 → 5, 6 → 10, 8 → 23, 10 → 51).
 
 * **Vorsicht** = halbes Risiko, strengere Signale, keine Trades gegen eine deutliche Gold-Tendenz.
   **Stopp** = keine neuen Einstiege.
@@ -275,6 +310,24 @@ Daten bleiben in `logs/news_cache.json`):
 * Abrufe senden den User-Agent `GoldScalper/2.0 (+demo bot)`, mindestens 60 s Abstand je Quelle,
   bei Fehlern wird bis 10 min gewartet. Ausschalten: Einstellungen → News oder `NEWS_ENABLED=false`.
 * Am Wochenende gibt es oft noch keinen Kalender der Folgewoche – dann ist die Terminliste leer.
+
+## Telegram
+
+Der Bot schickt dir auf Wunsch Nachrichten aufs Handy (nur senden – über Telegram kann niemand den Bot
+steuern):
+
+* jeder geschlossene Trade: `🟢 +12,40 € · KAUF Trend-Dip` mit Lot, Ein-/Ausstieg, Grund, Dauer und
+  „Heute: … · Konto …“ (optional auch jeder eröffnete Trade mit Auslöser)
+* am Ende jeder Handelszone (Asien, Europa/London, USA/New York): Ergebnis, Trefferquote, bester und
+  schlechtester Trade, Ergebnis je Methode
+* Tagesbericht nach Handelsschluss in New York (ca. 22:45 Uhr) mit Aufteilung nach Zonen – verpasste
+  Berichte (Mac war aus) werden beim nächsten Start nachgereicht
+* wichtige Warnungen (Bot gestoppt, Kapitalgrenze, „Schluss für heute“)
+
+Einrichtung: In Telegram **@BotFather** öffnen → `/newbot` → Namen wählen → den Token in der App unter
+Einstellungen → **Telegram** eintragen, „Telegram-Nachrichten“ einschalten, speichern. Danach deinem neuen
+Bot einmal „Hallo“ schreiben – die App erkennt den Chat automatisch und antwortet mit „Verbunden“.
+Der Token wird nur lokal in `settings.json` gespeichert (nur für dich lesbar) und nie angezeigt.
 
 ## Rücktest (alt vs. neu)
 
@@ -288,7 +341,15 @@ und v3 (alle Methoden, Auto-Einsatz) sowie Pullback und Asien-Range-Ausbruch ein
 Modellen und demselben Governor wie live. Grenzen: Futures- statt Broker-Kurs, künstliche Ticks, fester
 Spread, News und die News-Methoden sind nicht rücktestbar, sehr kleine Stichprobe.
 
-Ergebnis auf 5 Tagen Gold-Minutenkerzen (05.–09.10.2026, 1.500 € Start), ehrlich: **keine Methode zeigt
+**v4 (gleiche 5 Tage):** alle 12 rücktestbaren Methoden + Konsens: 31 Trades, 39 % Treffer, Ø −0,36 R,
+Endstand 1.425 € (v3: 1.383 €). Einzeln: Sitzungs-Mittel 7 Trades/71 % Treffer/±0 R, NY-Eröffnung
+4 Trades/75 %/+0,13 R, Trend-Dip 16 Trades/50 %/−0,13 R, Liquiditäts-Sweep 25/36 %/−0,36 R,
+Marken-Abpraller 15/33 %/−0,49 R, RSI-Divergenz 18/50 %/−0,36 R, Squeeze 0 Trades, Inside-Bar 1 Trade.
+Etwas besser als v3, aber weiterhin **kein nachgewiesener Vorteil** – die Stichproben sind winzig.
+Umkehr-Methoden haben einen Mindest-Stop von 1,5 ATR und warten auf eine Bestätigungs-Kerze, weil Gold
+in 15 Minuten im Schnitt > 2 ATR gegen den Einstieg schwankt.
+
+Ergebnis v3 auf 5 Tagen Gold-Minutenkerzen (05.–09.10.2026, 1.500 € Start), ehrlich: **keine Methode zeigt
 einen Vorteil.** v3 „normal“ (31 Trades, Ø −0,43 R, Endstand 1.383 €) liegt praktisch gleichauf mit v2
 „normal“ (29 Trades, 1.366 €); Pullback allein verliert (18 Trades, 28 % Treffer, Ø −0,63 R). Der
 Asien-Range-Ausbruch hatte nur 2 bestätigte Setups – bei Ranges von 37–73 USD passte bei 1 % Einsatz nicht
@@ -303,7 +364,8 @@ Schattenhandel positiv war; der Auto-Einsatz hat folgerichtig nie erhöht. Der S
 | `config.py` | Lädt und validiert Parameter aus `.env` |
 | `.env.example` | Vorlage für Zugangsdaten, Positionsgröße, Vorsicht, News, SL/TP, Strategie |
 | `guard.py` | TradeGovernor: Vorsichtsstufen, Limits, Verlust-Bremse, Trendfilter, Schattenhandel, Risiko-Lot |
-| `news.py` | News-Monitor: Kalender, FinancialJuice, Trump-Posts, Bewertung NORMAL/VORSICHT/STOPP |
+| `news.py` | News-Monitor: Kalender, FinancialJuice, Trump-Posts, Bewertung NORMAL/VORSICHT/STOPP, Schweregrad → Pausen-Minuten |
+| `tg_notify.py` | Telegram-Nachrichten: +/− je Trade, Bericht je Handelszone, Tagesbericht, Warnungen |
 | `backtest.py` | Rücktest alt vs. neu auf echten Gold-Minutenkerzen |
 | `mt5_bridge.py` | MT5-Schnittstelle: native API, mt5linux, eigene Socket-Brücke, Simulator |
 | `strategy.py` | Tick-Loop, Breakout-Detektor (O(1)), Bracket-Ausführung, Trailing, Statistik |

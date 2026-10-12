@@ -45,6 +45,8 @@ from mt5_bridge import C, BridgeError, MT5Bridge
 from news import NewsMonitor
 from regime import current_profile, session_key
 from strategy import ScalpingEngine
+from tg_notify import APP_KEYS as TELEGRAM_KEYS
+from tg_notify import TelegramNotifier
 
 try:
     from rich.text import Text as _RichText
@@ -288,6 +290,12 @@ class BotRuntime:
         self._refresh_settings_cfg()
         # Ein NewsMonitor für die ganze Server-Lebensdauer (liest die Einstellungen live)
         self.news = NewsMonitor(self._news_cfg, self.data_dir)
+        # Telegram-Berichte aufs Handy (nur senden; liest die Einstellungen live)
+        self.telegram = TelegramNotifier(get_app=lambda: self.settings.get("app") or {},
+                                         trades=lambda: self._journal().trades, account=self._tg_account,
+                                         running=lambda: bool(self._want_running),
+                                         is_sim=lambda: self._journal_key() == "sim", save_chat=self._tg_save_chat,
+                                         state_path=self.data_dir / "telegram_state.json")
         self._news_level_seen: Optional[str] = None
         self._news_stop_announced = False
         self._rate: Dict[str, float] = {}
@@ -363,6 +371,10 @@ class BotRuntime:
             await self.news.start()
         except Exception as exc:  # pragma: no cover - News dürfen den Server nie verhindern
             log.warning("News-Abruf konnte nicht gestartet werden: %r", exc)
+        try:
+            await self.telegram.start()
+        except Exception as exc:  # pragma: no cover - Telegram darf den Server nie verhindern
+            log.warning("Telegram konnte nicht gestartet werden: %r", exc)
         self._monitor_task = asyncio.ensure_future(self._monitor())
 
     async def shutdown(self) -> None:
@@ -373,6 +385,10 @@ class BotRuntime:
             log.error("Fehler beim Stoppen des Bots: %r", exc)
         await self._stop_bridge_proc()
         self.keep_awake.stop()
+        try:
+            await self.telegram.stop()
+        except Exception:  # pragma: no cover
+            pass
         if self._monitor_task is not None:
             self._monitor_task.cancel()
             await asyncio.gather(self._monitor_task, return_exceptions=True)
@@ -560,16 +576,18 @@ class BotRuntime:
                         f"TP {_de(data.get('tp'), digits)}")
                 self._markers.append({"t": now, "side": side, "kind": "open", "price": price, "profit": None,
                                       "ticket": data.get("ticket")})
+                self.telegram.trade_opened(data)
             elif kind == "close":
                 side, profit = str(data.get("side", "")), _num(data.get("profit"), 2) or 0.0
                 currency = str(data.get("currency") or currency)
-                self._record_trade(data, currency)
+                self.telegram.trade_closed(self._record_trade(data, currency))
                 text = (f"{side} #{data.get('ticket')} geschlossen ({data.get('reason', '')}): "
                         f"{_de(profit, 2, sign=True)} {currency}".rstrip())
                 self._markers.append({"t": now, "side": side, "kind": "close", "price": _num(data.get("exit")),
                                       "profit": profit, "ticket": data.get("ticket")})
             elif kind == "halt":
                 text = f"Bot gestoppt: {_de_text(data.get('reason', ''))}"
+                self.telegram.alert(text, key="halt")
             elif kind == "timestop":
                 text = f"Zeit-Stopp #{data.get('ticket')} nach {(_num(data.get('minutes')) or 0):.0f} min – Trade stagniert"
             else:
@@ -582,6 +600,8 @@ class BotRuntime:
                     if "Pause nach" in text or "Schluss für heute" in text:
                         self._notify("Schutz-Pause", text, key="guard:" + re.sub(r"\d+", "#", text),
                                      gap=NOTIFY_GAP_SEC)
+                        if "Schluss für heute" in text:
+                            self.telegram.alert(text, key="daystop", gap=3600.0)
             self._emit_event(kind, text, **data)
         except Exception as exc:  # pragma: no cover - defensiv
             log.debug("Ereignis-Verarbeitung fehlgeschlagen: %r", exc)
@@ -606,7 +626,7 @@ class BotRuntime:
             journal = self._journals[key] = TradeJournal(self.data_dir / name)
         return journal
 
-    def _record_trade(self, data: Dict[str, Any], currency: str) -> None:
+    def _record_trade(self, data: Dict[str, Any], currency: str) -> Dict[str, Any]:
         opened, closed = data.get("opened"), data.get("closed")
         duration = None
         if isinstance(opened, datetime) and isinstance(closed, datetime):
@@ -622,6 +642,29 @@ class BotRuntime:
             "login": getattr(acc, "login", None),
         })
         self._journal().add(trade)
+        return trade
+
+    # =========================================================================
+    #  Telegram
+    # =========================================================================
+    def _tg_account(self) -> Optional[Dict[str, Any]]:
+        engine = self.engine
+        acc = engine.state.account if engine is not None else None
+        if acc is None:
+            return None
+        return {"balance": _num(getattr(acc, "balance", None), 2), "equity": _num(getattr(acc, "equity", None), 2),
+                "currency": str(getattr(acc, "currency", "") or "")}
+
+    async def _tg_save_chat(self, chat_id: str) -> None:
+        """Automatisch erkannte Telegram-Chat-ID dauerhaft speichern."""
+        assert self._settings_lock is not None
+        async with self._settings_lock:
+            base = {"env": dict(self.settings.get("env") or {}), "app": dict(self.settings.get("app") or {}),
+                    "notice": self.settings.get("notice") or ""}
+            new = settings_mod.merge_settings(base, {"app": {"telegram_chat_id": str(chat_id)}})
+            settings_mod.save_settings(self.settings_path, new)
+            self.settings = new
+        self._publish("settings", {"settings": self.public_settings()})
 
     # =========================================================================
     #  Steuerung
@@ -857,6 +900,13 @@ class BotRuntime:
             if self._news_enabled() and any(old["env"].get(k) != new["env"].get(k) for k in news_keys):
                 self._spawn(self.news.refresh())   # neu eingeschaltete Quellen gleich abrufen (gedrosselt)
             self._update_keep_awake()
+            if any(old["app"].get(k) != new["app"].get(k) for k in TELEGRAM_KEYS if k != "telegram_chat_id") \
+                    and new["app"].get("telegram_enabled"):
+                try:
+                    ok, msg = await asyncio.wait_for(self.telegram.send_test(), 20.0)
+                except Exception:
+                    ok, msg = False, "Telegram: keine Antwort (Internet?)"
+                (notes if ok else warnings).append(msg)
             if not self._want_running and self.status == "ERROR":
                 self.error = ""
                 self._set_status("STOPPED", STATUS_LABELS["STOPPED"])
@@ -1678,6 +1728,7 @@ class BotRuntime:
             "theme": app.get("theme") if app.get("theme") in ("dark", "light") else "dark",
             "auto_start_bot": bool(app.get("auto_start_bot")),
             "auto_restart": bool(app.get("auto_restart")),
+            "telegram": self.telegram.status(),
             "is_macos": macos.is_macos(),
         }
 

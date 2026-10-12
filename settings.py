@@ -35,6 +35,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -49,7 +50,7 @@ SCHEMA_VERSION = 2
 
 PASSWORD_SET = "__gespeichert__"   # Platzhalter: Passwort vorhanden, wird nie an die Oberfläche geschickt
 GROUPS = ["Verbindung", "Strategie", "Methoden", "Risiko & Geld", "Vorsicht & Qualität", "News",
-          "Positions-Management", "App & Mac"]
+          "Positions-Management", "Telegram", "App & Mac"]
 
 SESSIONS = [
     {"value": "ASIA", "label": "Nacht (Asien)"},
@@ -253,6 +254,38 @@ SCHEMA: List[Dict[str, Any]] = [
            "daraus gehandelt. Höchstens 1 Trade je Tag und Richtung.",
            "bool", _env_bool("METHOD_RANGE", True),
            enabled_if={"key": "STRATEGY_MODE", "value": "adaptive"}),
+    _field("METHOD_SWEEP", "Methoden", "Stop-Jagd-Umkehr (Liquiditäts-Sweep)",
+           "Der Kurs sticht kurz unter das Tief (über das Hoch) von Vortag, Asien-Spanne oder letzter Stunde – dort liegen viele Stopps –, schließt aber gleich wieder zurück. Der Bot handelt die Umkehr, Stop knapp hinter der Spitze.",
+           "bool", _env_bool("METHOD_SWEEP", True),
+           enabled_if={"key": "STRATEGY_MODE", "value": "adaptive"}),
+    _field("METHOD_SQUEEZE", "Methoden", "Ausbruch nach Ruhephase (Squeeze)",
+           "Nach mindestens 10 sehr ruhigen Minuten (Bollinger-Bänder enger als Keltner-Kanal) wird der erste kräftige Ausbruch aus der Ruhe-Spanne gehandelt. Nachts ruht diese Methode.",
+           "bool", _env_bool("METHOD_SQUEEZE", True),
+           enabled_if={"key": "STRATEGY_MODE", "value": "adaptive"}),
+    _field("METHOD_TREND_DIP", "Methoden", "Kurzer Dip im Trend (RSI-2)",
+           "Wenn 5- und 15-Minuten-Trend gleich laufen: kurzer, übertriebener Rücksetzer (RSI-2 unter 10 bzw. über 90) und Drehung zurück in Trendrichtung.",
+           "bool", _env_bool("METHOD_TREND_DIP", True),
+           enabled_if={"key": "STRATEGY_MODE", "value": "adaptive"}),
+    _field("METHOD_SESSION_MEAN", "Methoden", "Rückkehr zum Sitzungs-Mittel",
+           "Entfernt sich der Kurs mehr als 2 Standardabweichungen vom Durchschnittskurs der laufenden Sitzung (Asien/London/New York) und dreht, wird die Rückkehr Richtung Mittel gehandelt – nicht an starken Trendtagen.",
+           "bool", _env_bool("METHOD_SESSION_MEAN", True),
+           enabled_if={"key": "STRATEGY_MODE", "value": "adaptive"}),
+    _field("METHOD_NY_OPEN", "Methoden", "Ausbruch der NY-Eröffnung",
+           "Spanne der ersten 15 Minuten nach der New-Yorker Börseneröffnung (09:30–09:45 NY). Bis 11:30 NY wird ein per Schlusskurs bestätigter Ausbruch gehandelt, höchstens 1 Trade je Tag und Richtung.",
+           "bool", _env_bool("METHOD_NY_OPEN", True),
+           enabled_if={"key": "STRATEGY_MODE", "value": "adaptive"}),
+    _field("METHOD_LEVEL", "Methoden", "Abpraller an runder Marke / Pivot",
+           "Runde Marken (alle 5 USD) und Pivot-Punkte des Vortags wirken oft wie Wände. Eine Kerze mit langem Docht, die an so einer Marke abprallt, löst einen Trade in Gegenrichtung aus.",
+           "bool", _env_bool("METHOD_LEVEL", True),
+           enabled_if={"key": "STRATEGY_MODE", "value": "adaptive"}),
+    _field("METHOD_INSIDE_BAR", "Methoden", "Inside-Bar-Ausbruch (M5)",
+           "Eine 5-Minuten-Kerze bleibt komplett innerhalb der vorherigen (Pause im Trend). Bricht der Kurs danach in Trendrichtung aus, steigt der Bot ein. Nur mit gleichem M5/M15-Trend.",
+           "bool", _env_bool("METHOD_INSIDE_BAR", True),
+           enabled_if={"key": "STRATEGY_MODE", "value": "adaptive"}),
+    _field("METHOD_DIVERGENCE", "Methoden", "RSI-Divergenz (Umkehr)",
+           "Neues Tief, aber der RSI ist höher als beim letzten Tief (bzw. neues Hoch mit schwächerem RSI): die Bewegung verliert Kraft. Gehandelt wird erst, wenn der Kurs sichtbar dreht.",
+           "bool", _env_bool("METHOD_DIVERGENCE", True),
+           enabled_if={"key": "STRATEGY_MODE", "value": "adaptive"}),
     _field("NEWS_TRADING", "Methoden", "Bei News handeln",
            "An: Nach wichtigen Veröffentlichungen (z. B. US-Inflation) dürfen die beiden News-Methoden im "
            "Sperrfenster handeln – alle anderen pausieren. Vor dem Termin handelt nie jemand. "
@@ -404,19 +437,21 @@ SCHEMA: List[Dict[str, Any]] = [
            "Posts von Donald Trump (Archiv-Spiegel von Truth Social, kann verzögert sein).",
            "bool", _env_bool("NEWS_TRUMP", True), enabled_if={"key": "NEWS_ENABLED", "value": True}),
     _field("NEWS_BLACKOUT_BEFORE_MIN", "News", "Sperre vor wichtigem Termin",
-           "So viele Minuten vor einem wichtigen US-Termin keine neuen Trades.",
+           "So viele Minuten vor den wichtigsten US-Terminen (Inflation, Arbeitsmarkt, Fed-Zins) keine neuen "
+           "Trades. Weniger wichtige Termine bekommen automatisch kürzere Pausen (2/3 bzw. 1/3).",
            "number", _env_float("NEWS_BLACKOUT_BEFORE_MIN", 15.0), min=0, max=240, step=1, unit="Min",
            enabled_if={"key": "NEWS_ENABLED", "value": True}),
     _field("NEWS_BLACKOUT_AFTER_MIN", "News", "Sperre nach wichtigem Termin",
-           "So viele Minuten nach dem Termin keine neuen Trades (der Kurs springt oft heftig).",
+           "So viele Minuten nach den wichtigsten Terminen keine neuen Trades (der Kurs springt oft heftig). "
+           "Weniger wichtige Termine: automatisch die Hälfte bzw. ein Drittel.",
            "number", _env_float("NEWS_BLACKOUT_AFTER_MIN", 30.0), min=0, max=240, step=1, unit="Min",
            enabled_if={"key": "NEWS_ENABLED", "value": True}),
     _field("NEWS_CLOSE_BEFORE_HIGH", "News", "Vor wichtigen Terminen schließen",
            "Offene Bot-Positionen 2 Minuten vor einem wichtigen US-Termin schließen.",
            "bool", _env_bool("NEWS_CLOSE_BEFORE_HIGH", True), enabled_if={"key": "NEWS_ENABLED", "value": True}),
     _field("NEWS_TRUMP_PAUSE_MIN", "News", "Vorsicht nach Trump-Post",
-           "So viele Minuten nach einem Trump-Post vorsichtiger handeln (bei Zöllen, Fed, China, Krieg … "
-           "gar nicht).",
+           "So viele Minuten nach einem Trump-Post vorsichtiger handeln (halbes Risiko). Bei Zöllen, Fed, China, "
+           "Krieg … vorher eine kurze Pause, deren Länge der Bot je nach Inhalt berechnet (meist 2–7 Min).",
            "number", _env_float("NEWS_TRUMP_PAUSE_MIN", 20.0), min=0, max=240, step=1, unit="Min",
            enabled_if={"key": "NEWS_ENABLED", "value": True}),
 
@@ -434,6 +469,39 @@ SCHEMA: List[Dict[str, Any]] = [
            "Offene Bot-Positionen schließen, wenn der Bot gestoppt oder die App beendet wird. "
            "Aus: Positionen bleiben mit SL/TP beim Broker geschützt offen.",
            "bool", _env_bool("CLOSE_ON_EXIT", False)),
+
+    # --- Telegram (v4, tg_notify.py) -------------------------------------------------------
+    _field("telegram_enabled", "Telegram", "Telegram-Nachrichten",
+           "Schickt dir Gewinn/Verlust jedes Trades, einen Bericht je Handelszone (Asien, Europa, USA) und den "
+           "Tagesbericht aufs Handy. Einrichtung: In Telegram @BotFather öffnen → /newbot → Namen wählen → den "
+           "Token unten einfügen und speichern. Danach deinem neuen Bot einmal „Hallo“ schreiben – die App erkennt "
+           "deinen Chat automatisch und antwortet mit „Verbunden“.",
+           "bool", False, scope="app"),
+    _field("telegram_token", "Telegram", "Bot-Token",
+           "Von @BotFather (z. B. 123456789:AA…). Wird nur lokal gespeichert und nie wieder angezeigt. "
+           "Leer lassen = bisherigen Token behalten.",
+           "password", "", scope="app", enabled_if={"key": "telegram_enabled", "value": True}),
+    _field("telegram_chat_id", "Telegram", "Chat-ID",
+           "Wird automatisch eingetragen, sobald du deinem Bot geschrieben hast. Nur ändern, wenn du weißt, "
+           "was du tust.",
+           "text", "", scope="app", enabled_if={"key": "telegram_enabled", "value": True}),
+    _field("telegram_trades", "Telegram", "Jeder geschlossene Trade",
+           "Nachricht mit +/− je Trade, Methode und Stand „heute“.",
+           "bool", True, scope="app", enabled_if={"key": "telegram_enabled", "value": True}),
+    _field("telegram_opened", "Telegram", "Auch eröffnete Trades",
+           "Zusätzlich eine Nachricht beim Einstieg (Methode und Auslöser).",
+           "bool", False, scope="app", enabled_if={"key": "telegram_enabled", "value": True}),
+    _field("telegram_sessions", "Telegram", "Bericht je Handelszone",
+           "Am Ende von Asien, Europa (London) und USA (New York): Ergebnis, Trefferquote, beste/schlechteste "
+           "Trades und Methoden.",
+           "bool", True, scope="app", enabled_if={"key": "telegram_enabled", "value": True}),
+    _field("telegram_daily", "Telegram", "Tagesbericht",
+           "Nach Handelsschluss in New York (ca. 22:45 Uhr): Tagesergebnis mit Aufteilung nach Zonen. "
+           "Verpasste Berichte werden beim nächsten Start nachgereicht.",
+           "bool", True, scope="app", enabled_if={"key": "telegram_enabled", "value": True}),
+    _field("telegram_alerts", "Telegram", "Wichtige Warnungen",
+           "Bot gestoppt, Kapitalgrenze erreicht, Schluss für heute nach Verlustserie.",
+           "bool", True, scope="app", enabled_if={"key": "telegram_enabled", "value": True}),
 
     # --- App & Mac ----------------------------------------------------------------------
     _field("auto_start_bot", "App & Mac", "Bot beim Öffnen starten",
@@ -578,6 +646,8 @@ def _coerce(field: Dict[str, Any], value: Any, check_range: bool = True) -> Any:
         text = str(value if value is not None else "").strip()[:200]
         if field["key"] == "MT5_LOGIN" and text and (not text.isdigit() or not 3 <= len(text) <= 15):
             raise ValueError(f"„{label}“: bitte nur die Kontonummer (Ziffern) eingeben")
+        if field["key"] == "telegram_chat_id" and text and not re.match(r"^(?:-?\d{1,20}|@[A-Za-z][A-Za-z0-9_]{4,40})$", text):
+            raise ValueError(f"„{label}“: bitte nur die Zahl (z. B. 123456789) eingeben")
         if field["key"] == "MT5_SERVER" and any(c in text for c in "\"'\\\n"):
             raise ValueError(f"„{label}“: ungültiger Servername")
         return text

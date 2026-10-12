@@ -45,7 +45,8 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from guard import CAUTION_LABELS, TradeGovernor, floor_volume, risk_lot
 from indicators import FeatureEngine
 from regime import PROFILES, session_key
-from signals import NEWS_MODELS, AdaptiveModel, methods_from_cfg
+from signals import (ALL_MODELS, BREAKOUT, METHOD_FIELDS, NEWS_MODELS, PULLBACK, RANGE, REVERSION, AdaptiveModel,
+                     methods_from_cfg)
 
 try:
     from zoneinfo import ZoneInfo
@@ -533,8 +534,8 @@ def print_details(bt: Backtest) -> None:
     if bt.gov is not None:
         parts = []
         enabled = methods_from_cfg(bt.cfg)
-        models = [m for m in ("Breakout", "Reversion", "Pullback", "Range-Ausbruch")
-                  if m in enabled and (bt.v3 or m in ("Breakout", "Reversion"))]
+        models = [m for m in ALL_MODELS
+                  if m in enabled and m not in NEWS_MODELS and (bt.v3 or m in (BREAKOUT, REVERSION))]
         for x in bt.gov.quality():
             if x["model"] not in models or x["model"] in NEWS_MODELS:
                 continue
@@ -568,20 +569,20 @@ def compare_variants(eurusd: float) -> List[Tuple[str, Any, bool, bool]]:
         base = load_config()
     old = replace(base, lot_mode="max", lot_max=True, margin_usage=0.90, daily_loss_limit=0.0,
                   daily_loss_limit_pct=0.0)
-    only = dict(method_breakout=False, method_reversion=False, method_pullback=False, method_range=False)
+    only = {fld: False for m, fld in METHOD_FIELDS.items() if m not in NEWS_MODELS}
+    v3_four = dict(only, **{METHOD_FIELDS[m]: True for m in (BREAKOUT, REVERSION, PULLBACK, RANGE)})
+    singles = [(f"v4 normal: nur {m}", replace(base, caution_level="normal", **dict(only, **{METHOD_FIELDS[m]: True})),
+                True, True) for m in ALL_MODELS if m not in NEWS_MODELS and m not in (BREAKOUT, REVERSION, RANGE)]
     return [
         ("ALT (v1: Lot max 90 %, ohne Limit)", old, False, False),
         ("ALT + 75-€-Tageslimit (v1-Standard)", replace(old, daily_loss_limit=75.0), False, False),
         ("v2 normal (Breakout+Reversion, 1 %)", replace(base, caution_level="normal"), True, False),
         ("v2 vorsichtig (Breakout+Reversion, 1 %)", replace(base, caution_level="vorsichtig"), True, False),
-        ("v3 normal (alle Methoden, 1 % + Auto)", replace(base, caution_level="normal"), True, True),
-        ("v3 vorsichtig (alle Methoden, 1 % + Auto)", replace(base, caution_level="vorsichtig"), True, True),
-        ("v3 sehr vorsichtig (alle Methoden)", replace(base, caution_level="sehr_vorsichtig"), True, True),
-        ("v3 normal: nur Pullback", replace(base, caution_level="normal", **dict(only, method_pullback=True)),
-         True, True),
-        ("v3 normal: nur Range-Ausbruch", replace(base, caution_level="normal", **dict(only, method_range=True)),
-         True, True),
-    ]
+        ("v3 normal (4 Methoden wie bisher)", replace(base, caution_level="normal", **v3_four), True, True),
+        ("v4 normal (alle 12 Methoden + Konsens)", replace(base, caution_level="normal"), True, True),
+        ("v4 vorsichtig (alle Methoden)", replace(base, caution_level="vorsichtig"), True, True),
+        ("v4 sehr vorsichtig (alle Methoden)", replace(base, caution_level="sehr_vorsichtig"), True, True),
+    ] + singles
 
 
 def main(argv: Optional[List[str]] = None) -> int:

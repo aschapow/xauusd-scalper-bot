@@ -1,0 +1,606 @@
+from __future__ import annotations
+
+# tg_notify.py - Telegram-Nachrichten aufs Handy (nur senden, keine Fernsteuerung).
+#
+# Was geschickt wird (einzeln in den Einstellungen "Telegram" schaltbar):
+#   * jeder geschlossene Bot-Trade mit Gewinn/Verlust und dem Stand "heute"
+#   * optional jeder eröffnete Trade (Methode + Auslöser)
+#   * Bericht am Ende jeder Handelszone: Asien, Europa (London), USA (New York) –
+#     Zonen wie im Dashboard (regime.session_key; London/NY-Überschneidung zählt zu Europa)
+#   * Tagesbericht nach Handelsschluss in New York (ca. 22:45 Uhr deutscher Zeit),
+#     verpasste Tagesberichte (Mac aus) werden beim nächsten Start nachgereicht
+#   * wichtige Warnungen (Bot gestoppt, Kapitalgrenze, Schluss für heute)
+#
+# Einrichtung (2 Minuten): In Telegram @BotFather öffnen -> /newbot -> Namen wählen -> den
+# Token (z. B. 123456789:AA...) in den Einstellungen eintragen. Danach dem neuen Bot einmal
+# "Hallo" schreiben: Die App erkennt den Chat automatisch, speichert die Chat-ID und
+# antwortet mit "Verbunden". Der Token bleibt lokal (settings.json, nur für dich lesbar) und
+# wird nie angezeigt oder geloggt.
+#
+# Netz: https://api.telegram.org (Bot-API, sendMessage/getUpdates). Ausfälle stören den Bot nie;
+# Nachrichten warten in einer kleinen Warteschlange (max. 50) und werden bei HTTP 429 verzögert.
+
+import asyncio
+import html
+import json
+import logging
+import math
+import os
+import re
+import time
+from collections import deque
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+
+from regime import session_key
+
+log = logging.getLogger("telegram")
+
+API_URL = "https://api.telegram.org/bot{token}/{method}"
+TOKEN_RX = re.compile(r"^\d{5,12}:[A-Za-z0-9_-]{30,64}$")
+CHAT_RX = re.compile(r"^(?:-?\d{1,20}|@[A-Za-z][A-Za-z0-9_]{4,40})$")
+LOOP_SEC = 15.0
+HTTP_TIMEOUT_SEC = 12.0
+QUEUE_MAX = 50
+ZONE_OF_SESSION = {"ASIA": "asia", "LONDON": "eu", "OVERLAP": "eu", "NY": "us"}
+ZONE_LABEL = {"asia": "Asien", "eu": "Europa (London)", "us": "USA (New York)"}
+ZONE_ICON = {"asia": "🌏", "eu": "🌍", "us": "🌎"}
+ZONE_ORDER = ("asia", "eu", "us")
+ZONE_LOOKBACK_SEC = 12 * 3600.0
+CURRENCY_SIGN = {"EUR": "€", "USD": "$", "GBP": "£", "CHF": "CHF"}
+WEEKDAYS = ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So")
+
+APP_KEYS = ("telegram_enabled", "telegram_token", "telegram_chat_id", "telegram_trades", "telegram_opened",
+            "telegram_sessions", "telegram_daily", "telegram_alerts")
+
+
+def zone_of(ts: float) -> Optional[str]:
+    """Handelszone ("asia"/"eu"/"us") zu einem Unix-Zeitpunkt, None = Pause/Wochenende."""
+    return ZONE_OF_SESSION.get(session_key(datetime.fromtimestamp(ts, timezone.utc)))
+
+
+def _num(x: Any) -> Optional[float]:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _de(x: float, digits: int = 2, sign: bool = False) -> str:
+    s = f"{abs(x):,.{digits}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    if sign:
+        return ("+" if x > 0 else "−" if x < 0 else "±") + s
+    return ("−" if x < 0 else "") + s
+
+
+def money(x: float, currency: str = "EUR", sign: bool = True) -> str:
+    return f"{_de(x, 2, sign)} {CURRENCY_SIGN.get(str(currency).upper(), str(currency) or '€')}"
+
+
+def _ts(value: Any) -> Optional[float]:
+    """Journal-Zeit (ISO, lokal ohne Zone oder mit Zone) -> Unix-Sekunden."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, datetime):
+        return value.timestamp()
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _side_de(side: Any) -> str:
+    return "KAUF" if str(side).upper() == "BUY" else "VERKAUF" if str(side).upper() == "SELL" else str(side)
+
+
+def _dur(sec: Any) -> str:
+    s = _num(sec)
+    if s is None:
+        return ""
+    m = int(round(s / 60.0))
+    return f"{m} Min" if m < 60 else f"{m // 60} Std {m % 60} Min"
+
+
+def summarize(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
+    profits = [_num(t.get("profit")) or 0.0 for t in trades]
+    wins = [p for p in profits if p > 0]
+    losses = [p for p in profits if p < 0]
+    by_model: Dict[str, List[float]] = {}
+    for t, p in zip(trades, profits):
+        by_model.setdefault(str(t.get("model") or "?"), []).append(p)
+    best = max(zip(profits, trades), key=lambda x: x[0], default=None)
+    worst = min(zip(profits, trades), key=lambda x: x[0], default=None)
+    return {"n": len(trades), "sum": sum(profits), "wins": len(wins), "losses": len(losses),
+            "gross_win": sum(wins), "gross_loss": -sum(losses), "by_model": by_model,
+            "best": best, "worst": worst}
+
+
+class TelegramNotifier:
+    """Sendet Trade-Ergebnisse und Berichte an einen Telegram-Chat. Wirft nie in den Aufrufer.
+
+    get_app():  aktuelle App-Einstellungen (dict mit telegram_*-Feldern)
+    trades():   Liste der geschlossenen Trades (Journal-Einträge, alt -> neu)
+    account():  {"balance", "equity", "currency"} oder None
+    running():  läuft der Bot gerade?
+    is_sim():   Simulator statt echtem MT5-Konto?
+    save_chat:  async Callback(chat_id) zum Speichern einer automatisch erkannten Chat-ID"""
+
+    def __init__(self, get_app: Callable[[], Dict[str, Any]], trades: Callable[[], List[Dict[str, Any]]],
+                 account: Callable[[], Optional[Dict[str, Any]]], running: Callable[[], bool],
+                 is_sim: Callable[[], bool], save_chat: Optional[Callable[[str], Any]] = None,
+                 state_path: Optional[Path] = None) -> None:
+        self._get_app = get_app
+        self._trades = trades
+        self._account = account
+        self._running = running
+        self._is_sim = is_sim
+        self._save_chat = save_chat
+        self.state_path = state_path
+        self._queue: Deque[Tuple[str, str]] = deque(maxlen=QUEUE_MAX)   # (Schlüssel, Text)
+        self._wake: Optional[asyncio.Event] = None
+        self._task: Optional["asyncio.Task[Any]"] = None
+        self._session: Any = None
+        self._ssl: Any = None
+        self._zone: Optional[str] = None
+        self._zone_ran = False                     # Bot lief in der aktuellen Zone
+        self._sent: Dict[str, float] = {}
+        self._update_offset: Optional[int] = None
+        self._next_discover = 0.0
+        self._retry_at = 0.0
+        self.last_ok: Optional[float] = None
+        self.last_error = ""
+        self._load_state()
+
+    # ------------------------------------------------------------------ Einstellungen
+    def _app(self) -> Dict[str, Any]:
+        try:
+            app = self._get_app() or {}
+        except Exception:
+            app = {}
+        return app if isinstance(app, dict) else {}
+
+    def token(self) -> str:
+        t = str(self._app().get("telegram_token") or "").strip()
+        return t if TOKEN_RX.match(t) else ""
+
+    def chat_id(self) -> str:
+        c = str(self._app().get("telegram_chat_id") or "").strip()
+        return c if CHAT_RX.match(c) else ""
+
+    def enabled(self) -> bool:
+        return bool(self._app().get("telegram_enabled")) and bool(self.token())
+
+    def ready(self) -> bool:
+        return self.enabled() and bool(self.chat_id())
+
+    def _flag(self, key: str, default: bool = True) -> bool:
+        v = self._app().get(key)
+        return default if v is None else bool(v)
+
+    def status(self) -> Dict[str, Any]:
+        """Für den Snapshot: eingeschaltet, verbunden, letzter Fehler (nie der Token)."""
+        app = self._app()
+        token_set = bool(str(app.get("telegram_token") or "").strip())
+        state = "aus"
+        if bool(app.get("telegram_enabled")):
+            if not token_set:
+                state = "Token fehlt"
+            elif not self.token():
+                state = "Token ungültig"
+            elif not self.chat_id():
+                state = "wartet auf deine erste Nachricht an den Bot"
+            elif self.last_error:
+                state = "Fehler"
+            else:
+                state = "verbunden"
+        return {"enabled": bool(app.get("telegram_enabled")), "state": state, "error": self.last_error,
+                "last_ok": self.last_ok, "queued": len(self._queue)}
+
+    # ------------------------------------------------------------------ Zustand (gesendete Berichte)
+    def _load_state(self) -> None:
+        if self.state_path is None:
+            return
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("sent"), dict):
+                self._sent = {str(k): float(v) for k, v in data["sent"].items() if isinstance(v, (int, float))}
+        except (OSError, ValueError):
+            pass
+
+    def _save_state(self) -> None:
+        if self.state_path is None:
+            return
+        cutoff = time.time() - 10 * 86400.0
+        self._sent = {k: v for k, v in self._sent.items() if v >= cutoff}
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_path.with_name(self.state_path.name + ".tmp")
+            tmp.write_text(json.dumps({"sent": self._sent}), encoding="utf-8")
+            os.replace(str(tmp), str(self.state_path))
+        except OSError as exc:
+            log.debug("Telegram-Zustand nicht speicherbar: %r", exc)
+
+    def _mark(self, key: str) -> bool:
+        """True, wenn der Bericht noch nicht verschickt wurde (und merkt ihn sich)."""
+        if key in self._sent:
+            return False
+        self._sent[key] = time.time()
+        self._save_state()
+        return True
+
+    # ------------------------------------------------------------------ Lebenszyklus
+    async def start(self) -> None:
+        if self._task is not None:
+            return
+        self._wake = asyncio.Event()
+        self._zone = zone_of(time.time())
+        self._zone_ran = bool(self._safe(self._running, False))
+        self._task = asyncio.ensure_future(self._loop())
+
+    async def stop(self) -> None:
+        task, self._task = self._task, None
+        if task is not None:
+            if self.ready() and self._queue:
+                try:
+                    await asyncio.wait_for(self._flush(), 8.0)
+                except Exception:
+                    pass
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        session, self._session = self._session, None
+        if session is not None:
+            try:
+                await session.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _safe(fn: Callable[[], Any], default: Any) -> Any:
+        try:
+            return fn()
+        except Exception:
+            return default
+
+    async def _loop(self) -> None:
+        while True:
+            try:
+                await self._tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # pragma: no cover - Sicherheitsnetz
+                log.debug("Telegram-Schleife: %r", exc)
+            try:
+                assert self._wake is not None
+                await asyncio.wait_for(self._wake.wait(), LOOP_SEC)
+            except asyncio.TimeoutError:
+                pass
+            if self._wake is not None:
+                self._wake.clear()
+
+    async def _tick(self) -> None:
+        now = time.time()
+        if self.enabled() and not self.chat_id() and now >= self._next_discover:
+            self._next_discover = now + 20.0
+            await self._discover_chat()
+        if self._safe(self._running, False):
+            self._zone_ran = True
+        zone = zone_of(now)
+        if zone != self._zone:
+            ended, self._zone = self._zone, zone
+            ran, self._zone_ran = self._zone_ran, bool(self._safe(self._running, False))
+            if ended is not None:
+                self._zone_report(ended, now, ran)
+                if zone is None and ended == "us":
+                    self._daily_report(datetime.fromtimestamp(now).date(), late=False)
+        self._catch_up_daily(now)
+        if self.ready() and self._queue and now >= self._retry_at:
+            await self._flush()
+
+    # ------------------------------------------------------------------ öffentliche Ereignisse
+    def _push(self, key: str, text: str) -> None:
+        if not self.enabled():
+            return
+        self._queue.append((key, text))
+        if self._wake is not None:
+            self._wake.set()
+
+    def trade_closed(self, trade: Dict[str, Any]) -> None:
+        """Nach jedem geschlossenen Bot-Trade (Journal-Eintrag)."""
+        try:
+            if not self.enabled() or not self._flag("telegram_trades"):
+                return
+            profit = _num(trade.get("profit")) or 0.0
+            cur = str(trade.get("currency") or "EUR")
+            icon = "🟢" if profit > 0 else "🔴" if profit < 0 else "⚪️"
+            entry, exit_ = _num(trade.get("entry")), _num(trade.get("exit"))
+            parts = [f"{icon} <b>{html.escape(money(profit, cur))}</b> · {_side_de(trade.get('side'))} "
+                     f"{html.escape(str(trade.get('model') or ''))}"]
+            line = []
+            vol = _num(trade.get("volume"))
+            if vol is not None:
+                line.append(f"{_de(vol, 2)} Lot")
+            if entry is not None and exit_ is not None:
+                line.append(f"{_de(entry, 2)} → {_de(exit_, 2)}")
+            if trade.get("reason"):
+                line.append(html.escape(str(trade.get("reason"))))
+            if _dur(trade.get("duration_sec")):
+                line.append(_dur(trade.get("duration_sec")))
+            if line:
+                parts.append(" · ".join(line))
+            today = self._day_trades(date.today())
+            st = summarize(today)
+            day = f"Heute: {money(st['sum'], cur)} ({st['n']} Trade{'s' if st['n'] != 1 else ''})"
+            acc = self._safe(self._account, None)
+            if isinstance(acc, dict) and _num(acc.get("balance")) is not None:
+                day += f" · Konto {money(_num(acc.get('balance')) or 0.0, acc.get('currency') or cur, sign=False)}"
+            parts.append(html.escape(day))
+            self._push("trade", self._sim_tag() + "\n".join(parts))
+        except Exception as exc:  # pragma: no cover
+            log.debug("Telegram trade_closed: %r", exc)
+
+    def trade_opened(self, data: Dict[str, Any]) -> None:
+        try:
+            if not self.enabled() or not self._flag("telegram_opened", False):
+                return
+            why = str(data.get("why") or "")
+            text = (f"▶️ {_side_de(data.get('side'))} {html.escape(str(data.get('model') or ''))} eröffnet"
+                    f" · {_de(_num(data.get('volume')) or 0.0, 2)} Lot @ {_de(_num(data.get('price')) or 0.0, 2)}")
+            if why:
+                text += f"\nAuslöser: {html.escape(why)}"
+            self._push("open", self._sim_tag() + text)
+        except Exception as exc:  # pragma: no cover
+            log.debug("Telegram trade_opened: %r", exc)
+
+    def alert(self, text: str, key: str = "alert", gap: float = 600.0) -> None:
+        """Wichtige Warnung (gedrosselt: gleicher key höchstens alle gap Sekunden)."""
+        if not self.enabled() or not self._flag("telegram_alerts"):
+            return
+        k = f"alert|{key}"
+        last = self._sent.get(k)
+        if last is not None and time.time() - last < gap:
+            return
+        self._sent[k] = time.time()
+        self._push("alert", self._sim_tag() + "⚠️ " + html.escape(text))
+
+    def _sim_tag(self) -> str:
+        return "🧪 <i>Simulation</i>\n" if self._safe(self._is_sim, False) else ""
+
+    # ------------------------------------------------------------------ Berichte
+    def _all_trades(self) -> List[Dict[str, Any]]:
+        out = []
+        for t in self._safe(self._trades, []) or []:
+            if isinstance(t, dict) and str(t.get("model") or "") != "Extern":
+                ts = _ts(t.get("closed"))
+                if ts is not None:
+                    out.append(dict(t, _ts=ts))
+        return out
+
+    def _day_trades(self, day: date) -> List[Dict[str, Any]]:
+        return [t for t in self._all_trades() if datetime.fromtimestamp(t["_ts"]).date() == day]
+
+    def _zone_report(self, zone: str, now: float, ran: bool) -> None:
+        if not self.enabled() or not self._flag("telegram_sessions"):
+            return
+        trades = [t for t in self._all_trades() if now - ZONE_LOOKBACK_SEC <= t["_ts"] <= now
+                  and zone_of(t["_ts"]) == zone]
+        if not trades and not ran:
+            return                                  # Bot lief in dieser Zone gar nicht
+        key = f"zone|{zone}|{datetime.fromtimestamp(now).date().isoformat()}"
+        if not self._mark(key):
+            return
+        st = summarize(trades)
+        cur = str((trades[0].get("currency") if trades else "") or self._cur())
+        head = f"{ZONE_ICON[zone]} <b>Sitzung {ZONE_LABEL[zone]} beendet</b>"
+        if not trades:
+            self._push("zone", self._sim_tag() + head + "\nKeine Trades in dieser Sitzung.")
+            return
+        lines = [head, self._result_line(st, cur)]
+        lines += self._detail_lines(st, cur)
+        today = summarize(self._day_trades(date.today()))
+        lines.append(f"Heute bisher: {html.escape(money(today['sum'], cur))} ({today['n']} Trades)")
+        self._push("zone", self._sim_tag() + "\n".join(lines))
+
+    def _daily_report(self, day: date, late: bool) -> None:
+        if not self.enabled() or not self._flag("telegram_daily"):
+            return
+        trades = self._day_trades(day)
+        if not trades and late:
+            return
+        key = f"day|{day.isoformat()}"
+        if key in self._sent:
+            return
+        if not trades and not self._zone_ran and not self._safe(self._running, False):
+            return
+        self._mark(key)
+        st = summarize(trades)
+        cur = str((trades[0].get("currency") if trades else "") or self._cur())
+        title = f"📅 <b>Tagesbericht {WEEKDAYS[day.weekday()]} {day.strftime('%d.%m.')}</b>"
+        if late:
+            title += " <i>(nachgereicht)</i>"
+        if not trades:
+            self._push("day", self._sim_tag() + title + "\nHeute keine Trades.")
+            return
+        acc = self._safe(self._account, None)
+        bal = _num(acc.get("balance")) if isinstance(acc, dict) else None
+        pct = ""
+        if bal is not None and not late and bal - st["sum"] > 0:
+            pct = f" ({_de(100.0 * st['sum'] / (bal - st['sum']), 1, sign=True)} %)"
+        lines = [title, self._result_line(st, cur, pct)]
+        zones = []
+        for z in ZONE_ORDER:
+            zt = [t for t in trades if zone_of(t["_ts"]) == z]
+            if zt:
+                zs = summarize(zt)
+                zones.append(f"{ZONE_ICON[z]} {ZONE_LABEL[z].split(' ')[0]} {money(zs['sum'], cur)} ({zs['n']})")
+        if zones:
+            lines.append(html.escape(" · ".join(zones)))
+        lines += self._detail_lines(st, cur)
+        if bal is not None and not late:
+            lines.append(f"Konto: {html.escape(money(bal, (acc or {}).get('currency') or cur, sign=False))}")
+        self._push("day", self._sim_tag() + "\n".join(lines))
+
+    def _catch_up_daily(self, now: float) -> None:
+        """Verpassten Tagesbericht von gestern nachreichen (z. B. Mac war abends aus)."""
+        if not self.ready() or not self._flag("telegram_daily"):
+            return
+        today = datetime.fromtimestamp(now).date()
+        y = today - timedelta(days=1)
+        if f"day|{y.isoformat()}" in self._sent:
+            return
+        if self._day_trades(y):
+            self._daily_report(y, late=True)
+        else:
+            self._sent[f"day|{y.isoformat()}"] = now      # nichts nachzureichen
+
+    def _cur(self) -> str:
+        acc = self._safe(self._account, None)
+        return str((acc or {}).get("currency") or "EUR") if isinstance(acc, dict) else "EUR"
+
+    @staticmethod
+    def _result_line(st: Dict[str, Any], cur: str, pct: str = "") -> str:
+        n = st["n"]
+        rate = f" ({round(100 * st['wins'] / n)} % Treffer)" if n else ""
+        icon = "🟢" if st["sum"] > 0 else "🔴" if st["sum"] < 0 else "⚪️"
+        return (f"{icon} <b>{html.escape(money(st['sum'], cur))}</b>{pct} · {n} Trade{'s' if n != 1 else ''} · "
+                f"{st['wins']} Gewinner / {st['losses']} Verlierer{rate}")
+
+    @staticmethod
+    def _detail_lines(st: Dict[str, Any], cur: str) -> List[str]:
+        out = []
+        if st["best"] is not None and st["n"] > 1:
+            (bp, bt), (wp, wt) = st["best"], st["worst"]
+            out.append(html.escape(f"Bester: {money(bp, cur)} ({bt.get('model') or '?'}) · "
+                                   f"Schlechtester: {money(wp, cur)} ({wt.get('model') or '?'})"))
+        models = sorted(st["by_model"].items(), key=lambda kv: -abs(sum(kv[1])))[:4]
+        if models:
+            out.append(html.escape("Methoden: " + " · ".join(f"{m} {money(sum(v), cur)} ({len(v)})"
+                                                             for m, v in models)))
+        return out
+
+    # ------------------------------------------------------------------ Netzwerk
+    async def _ensure_session(self) -> Any:
+        if self._session is not None and not getattr(self._session, "closed", False):
+            return self._session
+        import aiohttp
+
+        if self._ssl is None:
+            try:
+                from news import _make_ssl_context
+                self._ssl = _make_ssl_context()
+            except Exception:
+                self._ssl = None
+        timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SEC, connect=HTTP_TIMEOUT_SEC)
+        self._session = aiohttp.ClientSession(timeout=timeout, trust_env=True,
+                                              headers={"User-Agent": "GoldScalper/4.0 (+demo bot)"})
+        return self._session
+
+    async def _call(self, method: str, payload: Dict[str, Any], token: Optional[str] = None) -> Dict[str, Any]:
+        """Bot-API-Aufruf. Rückgabe = JSON-Antwort; Fehlertext ohne Token."""
+        token = token or self.token()
+        if not token:
+            return {"ok": False, "description": "Kein gültiger Bot-Token"}
+        try:
+            session = await self._ensure_session()
+            kw: Dict[str, Any] = {"json": payload}
+            if self._ssl is not None:
+                kw["ssl"] = self._ssl
+            async with session.post(API_URL.format(token=token, method=method), **kw) as resp:
+                try:
+                    data = await resp.json(content_type=None)
+                except Exception:
+                    data = {"ok": False, "description": f"HTTP {resp.status}"}
+                if not isinstance(data, dict):
+                    data = {"ok": False, "description": f"HTTP {resp.status}"}
+                data.setdefault("http_status", resp.status)
+                return data
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return {"ok": False, "description": f"Telegram nicht erreichbar ({type(exc).__name__})"}
+
+    async def send_text(self, text: str, chat_id: Optional[str] = None) -> Tuple[bool, str]:
+        chat = chat_id or self.chat_id()
+        if not chat:
+            return False, "Keine Chat-ID – schreib deinem Bot in Telegram einmal „Hallo“"
+        data = await self._call("sendMessage", {"chat_id": chat, "text": text[:4000], "parse_mode": "HTML",
+                                                "disable_web_page_preview": True})
+        if data.get("ok"):
+            self.last_ok, self.last_error = time.time(), ""
+            return True, ""
+        desc = str(data.get("description") or "unbekannter Fehler")[:160]
+        if data.get("http_status") == 429:
+            retry = _num((data.get("parameters") or {}).get("retry_after")) or 5.0
+            self._retry_at = time.time() + min(120.0, retry)
+        elif data.get("http_status") in (401, 404):
+            desc = "Bot-Token ungültig (bitte neu aus @BotFather kopieren)"
+        elif data.get("http_status") == 400 and "chat not found" in desc.lower():
+            desc = "Chat nicht gefunden – schreib deinem Bot zuerst eine Nachricht"
+        elif data.get("http_status") == 403:
+            desc = "Der Bot wurde in Telegram blockiert oder gestoppt"
+        self.last_error = desc
+        return False, desc
+
+    async def _flush(self) -> None:
+        while self._queue and time.time() >= self._retry_at:
+            key, text = self._queue[0]
+            ok, err = await self.send_text(text)
+            if ok:
+                self._queue.popleft()
+                await asyncio.sleep(0.35)          # Telegram: max. ~1 Nachricht/s je Chat
+                continue
+            if self._retry_at > time.time():
+                return                              # 429: später erneut
+            log.warning("Telegram: Nachricht nicht gesendet – %s", err)
+            self._queue.popleft()                   # dauerhafter Fehler: nicht endlos wiederholen
+            return
+
+    async def _discover_chat(self) -> None:
+        """Chat-ID automatisch erkennen: erste private Nachricht an den Bot."""
+        payload: Dict[str, Any] = {"timeout": 0, "allowed_updates": ["message"]}
+        if self._update_offset is not None:
+            payload["offset"] = self._update_offset
+        data = await self._call("getUpdates", payload)
+        if not data.get("ok"):
+            if data.get("http_status") in (401, 404):
+                self.last_error = "Bot-Token ungültig (bitte neu aus @BotFather kopieren)"
+            elif data.get("http_status") == 409:
+                self.last_error = "Der Bot ist mit einem Webhook verbunden – Chat-ID bitte von Hand eintragen"
+            return
+        found = None
+        for upd in data.get("result") or []:
+            if not isinstance(upd, dict):
+                continue
+            uid = upd.get("update_id")
+            if isinstance(uid, int):
+                self._update_offset = uid + 1
+            chat = ((upd.get("message") or {}).get("chat") or {})
+            if chat.get("type") == "private" and isinstance(chat.get("id"), int):
+                found = str(chat["id"])
+        if found is None:
+            return
+        if self._update_offset is not None:
+            await self._call("getUpdates", {"offset": self._update_offset, "timeout": 0})
+        ok, err = await self.send_text("✅ <b>Gold Scalper ist verbunden.</b>\nDu bekommst hier Gewinn/Verlust je Trade, "
+                                       "einen Bericht je Handelszone (Asien, Europa, USA) und den Tagesbericht.",
+                                       chat_id=found)
+        if ok and self._save_chat is not None:
+            try:
+                res = self._save_chat(found)
+                if asyncio.iscoroutine(res):
+                    await res
+                log.info("Telegram verbunden (Chat erkannt)")
+            except Exception as exc:
+                log.warning("Telegram: Chat-ID konnte nicht gespeichert werden: %r", exc)
+
+    async def send_test(self) -> Tuple[bool, str]:
+        if not self.token():
+            return False, "Telegram: Bot-Token fehlt oder ist ungültig"
+        if not self.chat_id():
+            return True, ("Telegram: Token gespeichert – schreib deinem Bot jetzt in Telegram einmal „Hallo“, "
+                          "die App verbindet sich dann automatisch")
+        ok, err = await self.send_text("🔔 Testnachricht vom Gold Scalper – Telegram ist eingerichtet.")
+        return ok, ("Telegram: Testnachricht gesendet" if ok else f"Telegram: {err}")

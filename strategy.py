@@ -209,6 +209,7 @@ class EngineState:
     # --- v2 ---
     last_decision: str = ""          # letzte Governor-/Risiko-Entscheidung (deutsch)
     last_decision_ts: float = 0.0    # Unix-Sekunden
+    last_entry: Optional[dict] = None   # v4: Auslöser des letzten Bot-Trades (Methode, Grund, Konsens)
     news: Any = None                 # letzte NewsAssessment (oder None)
     risk_mult: float = 1.0           # aktueller Risiko-Faktor aus News
     day_start_balance: float | None = None   # Balance zu Tagesbeginn (für DAILY_LOSS_LIMIT_PCT)
@@ -331,7 +332,8 @@ class ScalpingEngine:
                   side.lower(), side, side.lower(), tick.bid, tick.ask, sl, tp,
                   f" | Hinweis: {warn}" if warn else "")
         self._last_exec_error = ""
-        outcome = await self._execute(Plan(side, "Manuell", 1.0, sl, tp), tick, t_recv, risk_mult=mult)
+        outcome = await self._execute(Plan(side, "Manuell", 1.0, sl, tp, {"why": "Von dir per Klick ausgelöst"}), tick,
+                                      t_recv, risk_mult=mult)
         if outcome is None:
             return False, (self._last_exec_error or self.state.halted_reason
                            or "Order konnte nicht ausgeführt werden (siehe Log)")
@@ -903,8 +905,17 @@ class ScalpingEngine:
             else:
                 self.detector.reset()
             self.state.status = "Position offen"
+            d = plan.details or {}
+            self.state.last_entry = {
+                "time": time.time(), "ticket": outcome.ticket, "side": side, "model": plan.model,
+                "why": str(d.get("why") or ""), "score": round(float(d.get("weighted", plan.score) or 0.0), 3),
+                "confluence": [str(m) for m in (d.get("confluence") or [])][:4],
+                "opposed": [str(m) for m in (d.get("opposed") or [])][:3],
+                "risk_pct": d.get("risk_pct"), "rr": round(plan.tp_dist / plan.sl_dist, 2) if plan.sl_dist else None,
+            }
             self._emit("open", ticket=outcome.ticket, side=side, model=plan.model, volume=outcome.volume,
-                       price=outcome.price, sl=outcome.sl, tp=outcome.tp, score=plan.score, latency_ms=total_ms)
+                       price=outcome.price, sl=outcome.sl, tp=outcome.tp, score=plan.score, latency_ms=total_ms,
+                       why=str(d.get("why") or ""))
 
             if not await self.bridge.ensure_protected(outcome.ticket, side, outcome.sl, outcome.tp):
                 tlog.critical("Position #%d wurde aus Sicherheitsgründen geschlossen", outcome.ticket)
@@ -1023,6 +1034,7 @@ class ScalpingEngine:
                                   if self.state.day_start_balance is not None else None),
             "strategy": "adaptive" if self.adaptive else "breakout",
             "last_decision": self.state.last_decision or snap.get("last_decision", ""),
+            "last_entry": dict(self.state.last_entry) if self.state.last_entry else None,
         })
         cap_pct, cap_note = self.risk_cap()
         auto_on = bool(getattr(self.cfg, "auto_risk", True)) and snap["lot_mode"] == "risk"

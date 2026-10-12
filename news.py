@@ -5,11 +5,15 @@ from __future__ import annotations
 # Drei inoffizielle, kostenlose Quellen werden im Hintergrund abgefragt:
 #
 # * Wirtschaftskalender (ForexFactory-Export, faireconomy.media) – alle 15 Min.
-#   Wichtige US-Termine (Impact "High") sperren neue Einstiege von
-#   NEWS_BLACKOUT_BEFORE_MIN vor bis NEWS_BLACKOUT_AFTER_MIN nach dem Termin,
-#   mittlere Termine ("Medium") bedeuten ±10 Min VORSICHT.
-# * FinancialJuice-Schlagzeilen (RSS) – jede Minute.
-# * Trump-Posts (trumpstruth.org, RSS-Spiegel von Truth Social) – alle 2 Min.
+#   Wichtige US-Termine (Impact "High") sperren neue Einstiege vor/nach dem Termin – je nach
+#   Bedeutung (event_window): CPI/NFP/Fed-Zins voll NEWS_BLACKOUT_BEFORE/AFTER_MIN (15/30),
+#   PCE/BIP/Einzelhandel/ISM ... 10/15, übrige High-Termine 5/10 Min.
+#   Mittlere Termine ("Medium") bedeuten ±10 Min VORSICHT.
+# * FinancialJuice-Schlagzeilen (RSS) – jede Minute. v4: Jede wichtige Meldung bekommt einen
+#   Schweregrad 0..10 und daraus eine eigene Pausenlänge (headline_severity, z. B. Tanker-Angriff
+#   2 Min, Großmächte-Krieg bis 51 Min); eine Häufung von Schlagzeilen pausiert nur 2-3 Min.
+# * Trump-Posts (trumpstruth.org, RSS-Spiegel von Truth Social) – alle 2 Min. Mit Markt-Stichwort
+#   kurze Pause je nach Inhalt (2-7 Min, max. NEWS_TRUMP_PAUSE_MIN), danach VORSICHT.
 #
 # Ergebnis ist eine NewsAssessment mit Ampel NORMAL / VORSICHT / STOPP, einem
 # deutschen Grund, einer Gold-Tendenz (bias -1..+1) und einem Risiko-Faktor.
@@ -88,8 +92,7 @@ RISK_MULT = {"NORMAL": 1.0, "VORSICHT": 0.5, "STOPP": 0.0}
 # Regeln (Minuten bzw. Sekunden)
 MEDIUM_EVENT_WINDOW_MIN = 10.0          # mittlerer Termin: VORSICHT ±10 Min
 HEADLINE_CAUTION_MIN = 10.0             # wichtige Schlagzeile < 10 Min: VORSICHT
-HEADLINE_BURST_WINDOW_MIN = 5.0         # >= 2 wichtige Schlagzeilen < 5 Min ...
-HEADLINE_STOP_MIN = 15.0                # ... bzw. Eilmeldung/Krieg/Angriff: STOPP 15 Min
+HEADLINE_BURST_WINDOW_MIN = 5.0         # >= 2 wichtige Schlagzeilen < 5 Min: kurze Pause (2-3 Min)
 CLOSE_BEFORE_SEC = 120.0                # Positionen ab 2 Min vor High-Termin schließen
 CALENDAR_STALE_SEC = 2 * 3600.0         # Kalender > 2 h nicht aktualisierbar ...
 CALENDAR_COVER_MARGIN_SEC = 86400.0     # ... und Cache deckt "jetzt" nicht ab -> VORSICHT
@@ -223,6 +226,12 @@ def _fmt_dur(sec: float, round_up: bool = True) -> str:
         return f"{m} Min"
     h, r = divmod(m, 60)
     return f"{h} Std {r} Min" if r else f"{h} Std"
+
+
+def _de1(x: float) -> str:
+    """Zahl mit max. 1 Nachkommastelle, deutsch ("6", "6,5")."""
+    v = round(float(x), 1)
+    return (f"{v:.0f}" if v == int(v) else f"{v:.1f}").replace(".", ",")
 
 
 def _ago(sec: float) -> str:
@@ -567,6 +576,257 @@ def classify(text: str, source: str = "headlines", title: Optional[str] = None) 
 
 
 # =============================================================================
+#  Schweregrad einer Meldung -> genaue Pausen-Minuten (v4)
+# =============================================================================
+# Statt pauschal 15 Min STOPP bekommt jede wichtige Meldung einen Schweregrad 0..10 und daraus
+# eine eigene Pausenlänge:  Minuten = 2 x 1,5^(Schwere - 2)  (gerundet, 2..60 Min)
+#   Schwere 2 -> 2 Min · 3 -> 3 · 4 -> 5 · 5 -> 7 · 6 -> 10 · 7 -> 15 · 8 -> 23 · 9 -> 34 · 10 -> 51
+# Unter Schwere 2 gibt es keinen STOPP (nur VORSICHT = halbes Risiko).
+#
+# Grundwert (höchster passender):  Atomwaffen-Einsatz 9 · Kriegserklärung/Bündnisfall (Art. 5)/
+# Generalmobilmachung 8 · Invasion/Bodenoffensive 6,5 · Fed-Notfallsitzung/-zinsschritt bzw.
+# US-Zahlungsausfall 6 · Krieg 4,5 · Angriff/Rakete/Luftschlag/Bombe 3 · Drohne/Explosion 2,5 ·
+# Eilmeldung 2 · sonstige wichtige Meldung 1,5.
+# Beteiligte (nur bei militärischen Meldungen; Sprecher wie "US says ..." zählen nicht):
+#   zwei Großmächte gegeneinander (USA, Russland, China, NATO, Deutschland, Frankreich, UK, Japan, EU,
+#   Indien) +3 · Großmacht gegen Regionalmacht +1,5 · zwei Regionalmächte +1 · nur eine Großmacht +0,5.
+#   Laufende Konflikte (Russland–Ukraine, Israel–Gaza/Hamas/Hisbollah, Huthi-Angriffe) -1.
+# Verschärfung (massiv, Eskalation, Vergeltung, Mobilmachung, Dutzende Tote ...) je +0,75 (max +1,5).
+# Abschwächung: Nebenziel/kleiner Akteur (Tanker, Schiff, Pipeline, Raffinerie, Huthi, Miliz,
+#   Piraten ...) bzw. "abgefangen/keine Opfer/kein Schaden/Übung/Test" je -1 (max -2,5);
+#   Drohung/Spekulation ("could", "threatens", "considering" ...) -1,5; Entspannung (Waffenruhe,
+#   Friedensgespräche) -2.
+# Mehrere passende Meldungen hintereinander (laufende Lage, 10 Min) +0,5 je weiterer (max +1,5).
+# Militärische Meldungen (Krieg/Angriff) und Eilmeldungen haben mindestens Schwere 2 (= 2 Min).
+#
+# Beispiele: "Houthis attack oil tanker in Red Sea" -> 2 Min · "Iran launches missiles at Israel" -> 5 Min ·
+# "Russia attacks Germany" -> 10 Min · "Russia declares war on Germany" -> 51 Min.
+# Wie alles hier: grobe Stichwort-Heuristik, sie versteht keine Sätze.
+SEV_MIN_STOP = 2.0                       # ab dieser Schwere STOPP
+STOP_MIN_FLOOR, STOP_MIN_CAP = 2, 60     # Minuten
+SEV_CLUSTER_WIN_SEC = 10 * 60.0
+BURST_STOP_MIN = (2, 3)                  # Schlagzeilen-Häufung: 2 Min, ab 4 Meldungen 3 Min
+
+
+def stop_minutes(score: float) -> int:
+    """Pausenlänge (Minuten) zu einer Schwere 0..10; 0 = kein STOPP."""
+    if score < SEV_MIN_STOP:
+        return 0
+    m = int(round(2.0 * 1.5 ** (min(10.0, score) - 2.0)))
+    return max(STOP_MIN_FLOOR, min(STOP_MIN_CAP, m))
+
+
+def severity_label(score: float) -> str:
+    if score >= 8.5:
+        return "extrem"
+    if score >= 6.0:
+        return "hoch"
+    if score >= 4.0:
+        return "mittel"
+    if score >= SEV_MIN_STOP:
+        return "gering"
+    return "keine Pause"
+
+
+_SEV_BASE: List[Tuple[float, str, "re.Pattern[str]"]] = [
+    (9.0, "Atomwaffen", _rx(r"\bnuclear\s+(?:strike|attack|detonation|explosion|blast|war|weapons?\s+(?:used|launched|"
+                            r"fired|detonated))\b|\bnuked?\b|\batomic bomb\b|\bmushroom cloud\b")),
+    (8.0, "Kriegserklärung", _rx(r"\bdeclar(?:es|ed|ing)\s+war\b|\bdeclaration of war\b|\barticle\s*5\b"
+                                 r"|\bstate of war\b|\bgeneral mobili[sz]ation\b|\bworld war\b|\bww(?:3|iii)\b")),
+    (6.5, "Invasion", _rx(r"\binvasion\b|\binvad(?:e|es|ed|ing)\b|\bground (?:offensive|invasion|assault)\b"
+                          r"|\btroops (?:cross|crossed|crossing|enter|entered|entering)\b")),
+    (6.0, "Fed-Notfall", _rx(r"\bemergency\s+(?:rate|fed|fomc|meeting|cut|hike)\w*|\bintermeeting\b")),
+    (6.0, "US-Zahlungsausfall", _rx(r"\b(?:us|u\.s\.|united states|treasury)\b.{0,40}\bdefault(?:s|ed)?\b"
+                                    r"|(?<!by )\bdefault(?:s|ed)?\b.{0,40}\b(?:us|u\.s\.|united states|treasury)\b")),
+    (4.5, "Krieg", _rx(_WAR)),
+    (3.0, "Angriff", _rx(_ATTACK + r"|\brockets?\b|\bshell(?:ing|ed)\b")),
+    (2.5, "Drohne/Explosion", _rx(r"\bdrones?\b|\bexplosions?\b|\bblasts?\b")),
+    (2.0, "Eilmeldung", _rx(r"\bbreaking\b")),
+]
+_MILITARY = frozenset(("Atomwaffen", "Kriegserklärung", "Invasion", "Krieg", "Angriff", "Drohne/Explosion"))
+
+# Akteure: (Name, Großmacht?, Muster). "US" nur in Großbuchstaben (sonst "us" = uns).
+_ACTORS: List[Tuple[str, bool, "re.Pattern[str]"]] = [
+    ("USA", True, _rx(r"(?-i:\bUS\b|\bU\.S\.|\bUSA\b)|\bunited states\b|\bamerica(?:n|ns)?\b|\bpentagon\b"
+                      r"|\bwhite house\b|\btrump\b")),
+    ("Russland", True, _rx(_RUSSIA + r"|\bmoscow\b")),
+    ("China", True, _rx(_CHINA + r"|\bpla\b")),
+    ("NATO", True, _rx(r"\bnato\b")),
+    ("Deutschland", True, _rx(r"\bgerman(?:y|s)?\b|\bberlin\b|\bbundeswehr\b")),
+    ("Frankreich", True, _rx(r"\bfran(?:ce|ce's)\b|\bfrench\b|\bparis\b")),
+    ("UK", True, _rx(r"(?-i:\bUK\b)|\bbritain\b|\bbritish\b|\bunited kingdom\b")),
+    ("Japan", True, _rx(r"\bjapan(?:ese)?\b|\btokyo\b")),
+    ("EU", True, _rx(r"(?-i:\bEU\b)|\beuropean union\b")),
+    ("Indien", True, _rx(r"\bindia(?:n|ns)?\b|\bnew delhi\b")),
+    ("Iran", False, _rx(_IRAN)),
+    ("Israel", False, _rx(r"\bisrael(?:i|is|'s)?\b|\bidf\b")),
+    ("Ukraine", False, _rx(r"\bukrain(?:e|ian|ians|e's)\b|\bkyiv\b|\bkiev\b")),
+    ("Taiwan", False, _rx(r"\btaiwan(?:ese)?\b|\btaipei\b")),
+    ("Nordkorea", False, _rx(r"\bnorth korea(?:n|ns)?\b|\bpyongyang\b|\bdprk\b")),
+    ("Südkorea", False, _rx(r"\bsouth korea(?:n|ns)?\b|\bseoul\b")),
+    ("Pakistan", False, _rx(r"\bpakistan(?:i|is)?\b|\bislamabad\b")),
+    ("Saudi-Arabien", False, _rx(r"\bsaudi\w*\b|\briyadh\b")),
+    ("Türkei", False, _rx(r"\bturkey\b|\bturkish\b|\bt[uü]rkiye\b|\bankara\b")),
+    ("Polen", False, _rx(r"\bpoland\b|\bpolish\b|\bwarsaw\b")),
+    ("Baltikum", False, _rx(r"\bestonia\w*\b|\blatvia\w*\b|\blithuania\w*\b|\bbaltic\b")),
+    ("Finnland", False, _rx(r"\bfinland\b|\bfinnish\b")),
+    ("Gaza", False, _rx(r"\bgaza\b|\bhamas\b|\bhezbollah\b|\blebanon\b")),
+    ("Huthi", False, _rx(r"\bhouthis?\b|\byemen\w*\b|\bred sea\b")),
+]
+_ONGOING = (frozenset(("Russland", "Ukraine")), frozenset(("Israel", "Gaza")), frozenset(("USA", "Huthi")),
+            frozenset(("Israel", "Huthi")))
+_ONGOING_SINGLE = frozenset(("Ukraine", "Gaza", "Huthi"))
+_SPEAKER_RX = _rx(r"^\s*(?:'s\s+)?(?:\w+\s+){0,2}?(?:says|said|say|tells|told|officials?|spokes\w*|warns|warned|"
+                  r"urges|calls|condemns|denies|sources|statement|reports?|according|ministry|minister)\b")
+_MIL_VERB_RX = _rx(r"\battack\w*|\bstrikes?\b|\bstruck\b|\bmissiles?\b|\bbomb\w*|\binvad\w*|\binvasion\b|\bwar\b"
+                   r"|\bdeclar\w*|\bfires?\b|\bfired\b|\blaunch\w*|\bshell\w*|\brockets?\b|\bdrones?\b|\bhits?\b")
+_SEV_PLUS: List[Tuple[str, "re.Pattern[str]"]] = [
+    ("massiv", _rx(r"\bmassive\b|\blarge[- ]scale\b|\bfull[- ]scale\b|\ball[- ]out\b|\bwave of\b|\bbarrage\b")),
+    ("Eskalation", _rx(r"(?<!de-)(?<!de)\bescalat\w*")),
+    ("Vergeltung", _rx(r"\bretaliat\w*|\brevenge\b|\bcounter[- ]?attack\w*")),
+    ("Mobilmachung", _rx(r"\bmobili[sz]\w*|\bmartial law\b|\breservists?\b")),
+    ("viele Opfer", _rx(r"\b(?:dozens|scores|hundreds|thousands)\s+(?:of\s+\w+\s+)?(?:killed|dead|casualties)\b"
+                        r"|\bmass casualt\w*")),
+    ("Hauptstadt", _rx(r"\bcapital\b|\bwashington\b|\bbeijing\b|\bmoscow\b|\bberlin\b|\bparis\b|\blondon\b|\btokyo\b")),
+]
+_SEV_MINUS: List[Tuple[str, "re.Pattern[str]"]] = [
+    ("Nebenziel", _rx(r"\btankers?\b|\bvessels?\b|\bships?\b|\bfreighters?\b|\bcargo\b|\bpipelines?\b|\brefiner\w*"
+                      r"|\boil (?:field|facility|facilities|depot)s?\b|\bborder (?:post|guard)s?\b|\bconvoy\b")),
+    ("kleiner Akteur", _rx(r"\bhouthis?\b|\bmilitia\w*|\brebels?\b|\binsurgents?\b|\bpirates?\b|\bgunmen\b"
+                           r"|\bisis\b|\bislamic state\b|\bterrorists?\b")),
+    ("ohne Schaden", _rx(r"\bintercept\w*|\bshot down\b|\bno (?:casualties|injuries|damage|deaths)\b|\bminor\b"
+                         r"|\blimited\b|\bfoiled\b|\bthwarted\b|\bfalse alarm\b|\brepelled\b|\bcontained\b")),
+    ("Übung/Test", _rx(r"\bdrills?\b|\bexercises?\b|\bmissile tests?\b|\btest[- ]fire\w*|\btest launch\w*")),
+]
+_SEV_SPECULATIVE = _rx(r"\bcould\b|\bmay\b|\bmight\b|\bwould\b|\bthreat(?:en|ens|ened|s)?\b|\bwarns? of\b|\bif\b"
+                       r"|\bconsider\w*|\bplans? to\b|\bready to\b|\bprepared to\b|\bpossible\b|\bpotential\b"
+                       r"|\brumou?rs?\b|\bunconfirmed\b|\bden(?:y|ies|ied)\b|\brules? out\b|\bno plans?\b|\brisk of\b")
+_SEV_CALM = _rx(r"\bcease[- ]?fires?\b|\btruce\b|\barmistice\b|\bpeace\b|\bde-?escalat\w*|\btalks?\b|\bwithdraw\w*")
+_TRUMP_ACTION = _rx(r"\beffective immediately\b|\bstarting (?:today|tomorrow|monday|tuesday|wednesday|thursday|friday)\b"
+                    r"|\b\d+\s?%|\bsigned\b|\bexecutive order\b|\bannounc\w*|\bimpos\w*|\bwill (?:raise|increase|cut)\b")
+
+
+@dataclass
+class Severity:
+    score: float = 0.0                   # 0..10
+    minutes: int = 0                     # Pausenlänge (0 = kein STOPP)
+    label: str = "keine Pause"
+    base: str = ""                       # wichtigster Grund (z. B. "Angriff")
+    notes: List[str] = field(default_factory=list)   # Zu-/Abschläge in Kurzform
+
+    def describe(self) -> str:
+        bits = [self.base] if self.base else []
+        bits.extend(self.notes[:3])
+        return ", ".join(bits)
+
+
+def _actor_hits(s: str) -> List[Tuple[int, int, str, bool]]:
+    """(Start, Ende, Name, Großmacht) aller Akteure; Sprecher ("US says ...") werden weggelassen."""
+    hits: List[Tuple[int, int, str, bool]] = []
+    for name, major, rx in _ACTORS:
+        for m in rx.finditer(s):
+            if _SPEAKER_RX.match(s[m.end():m.end() + 40]):
+                continue
+            hits.append((m.start(), m.end(), name, major))
+    hits.sort()
+    return hits
+
+
+def _actor_bonus(s: str) -> Tuple[float, str]:
+    """Bonus für die Beteiligten einer militärischen Meldung (siehe oben)."""
+    actors = _actor_hits(s)
+    if not actors:
+        return 0.0, ""
+    names = {a[2] for a in actors}
+    pairs = set()
+    for v in _MIL_VERB_RX.finditer(s):
+        before = [a for a in actors if v.start() - 70 <= a[1] <= v.start()]
+        after = [a for a in actors if v.end() <= a[0] <= v.end() + 70]
+        for a in before:
+            for b in after:
+                if a[2] != b[2]:
+                    pairs.add((a[2], b[2], a[3], b[3]))
+    # "Russia-Germany war", "war between US and China": zwei Akteure direkt nebeneinander
+    for i, a in enumerate(actors):
+        for b in actors[i + 1:]:
+            if a[2] != b[2] and 0 <= b[0] - a[1] <= 12 and _MIL_VERB_RX.search(s[max(0, a[0] - 30):b[1] + 30]):
+                pairs.add((a[2], b[2], a[3], b[3]))
+    best, why = 0.0, ""
+    for a, b, ma, mb in pairs:
+        if frozenset((a, b)) in _ONGOING:
+            val, txt = -1.0, f"laufender Konflikt {a}/{b}"
+        elif ma and mb:
+            val, txt = 3.0, f"Großmächte {a}/{b}"
+        elif ma or mb:
+            val, txt = 1.5, f"{a}/{b}"
+        else:
+            val, txt = 1.0, f"{a}/{b}"
+        if not why or val > best:
+            best, why = val, txt
+    if why:
+        return best, why
+    if names & _ONGOING_SINGLE:
+        return -1.0, "laufender Konflikt " + "/".join(sorted(names & _ONGOING_SINGLE))
+    majors = sorted(a[2] for a in actors if a[3])
+    if majors:
+        return 0.5, majors[0]
+    return 0.0, ""
+
+
+def headline_severity(text: str, source: str = "headlines", impact: str = "high",
+                      severe: bool = False, market_tags: Optional[List[str]] = None) -> Severity:
+    """Schweregrad (0..10) und Pausenlänge einer Schlagzeile bzw. eines Trump-Posts (ohne Häufungs-Zuschlag)."""
+    s = _norm_text(text or "")
+    if source == "trump":
+        tags = list(market_tags or [])
+        if not tags:
+            return Severity()
+        score = 2.5 + min(1.5, 0.75 * (len(tags) - 1))
+        notes = [", ".join(tags[:3])]
+        if _TRUMP_ACTION.search(s):
+            score += 1.5
+            notes.append("konkrete Maßnahme")
+        if _SEV_SPECULATIVE.search(s):
+            score -= 1.5
+            notes.append("nur Drohung/Ankündigung")
+        score = max(SEV_MIN_STOP, min(10.0, score))
+        return Severity(round(score, 2), stop_minutes(score), severity_label(score), "Trump", notes)
+    if impact != "high":
+        return Severity()
+    base, base_name = 1.5, ""
+    for val, name, rx in _SEV_BASE:
+        if rx.search(s):
+            base, base_name = val, name
+            break
+    score = base
+    notes: List[str] = []
+    military = base_name in _MILITARY
+    if military:
+        bonus, who = _actor_bonus(s)
+        if who:
+            score += bonus
+            notes.append(who)
+        plus = [n for n, rx in _SEV_PLUS if rx.search(s)]
+        if plus:
+            score += min(1.5, 0.75 * len(plus))
+            notes.extend(plus[:2])
+        minus = [n for n, rx in _SEV_MINUS if rx.search(s)]
+        if minus:
+            score -= min(2.5, 1.0 * len(minus))
+            notes.extend(minus[:2])
+    if base_name and _SEV_SPECULATIVE.search(s):
+        score -= 1.5
+        notes.append("nur Drohung/Spekulation")
+    if base_name and _SEV_CALM.search(s):
+        score -= 2.0
+        notes.append("Entspannung")
+    if severe or base_name in ("Eilmeldung",) or military:
+        score = max(score, SEV_MIN_STOP)
+    score = max(0.0, min(10.0, score))
+    return Severity(round(score, 2), stop_minutes(score), severity_label(score), base_name or "wichtige Meldung", notes)
+
+
+# =============================================================================
 #  Kalender: Parser und deutsche Terminnamen
 # =============================================================================
 _EVENT_NAMES_DE: List[Tuple["re.Pattern[str]", str]] = [
@@ -851,6 +1111,48 @@ def settings_from(cfg: Any) -> NewsSettings:
 # =============================================================================
 #  NewsMonitor
 # =============================================================================
+def _set_severity(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Schwere + Pausenlänge an einem Eintrag speichern (Schlagzeile: allgemein, Trump: Markt-Stichwörter)."""
+    text = item.get("text") or item.get("title") or ""
+    if item.get("source") == "trump" or item.get("trump_post"):
+        tv = headline_severity(text, "trump", market_tags=item.get("market_tags"))
+        item.update(tsev=tv.score, tstop_min=tv.minutes, tsev_txt=tv.describe())
+    if item.get("source") == "trump":
+        item.update(sev=0.0, stop_min=0, sev_label="", sev_txt="", sev_base="")
+        return item
+    sv = headline_severity(text, "headlines", str(item.get("impact") or "low"), bool(item.get("severe")))
+    item.update(sev=sv.score, stop_min=sv.minutes, sev_label=sv.label, sev_txt=sv.describe(), sev_base=sv.base)
+    return item
+
+
+# Wirtschaftskalender: Pause je nach Bedeutung des Termins (Anteil von NEWS_BLACKOUT_BEFORE/AFTER_MIN)
+#   A (CPI, NFP, Fed-Zinsentscheid/Statement/Pressekonferenz):           voll  (Standard 15 / 30 Min)
+#   B (PCE, BIP, Einzelhandel, PPI, ISM, JOLTS, Arbeitslosenquote, Löhne,
+#      Fed-Chef-Rede, Fed-Protokoll/-Projektionen):                        2/3 davor, 1/2 danach (10 / 15)
+#   C (alle übrigen "High"-Termine, z. B. Erstanträge, ADP, Uni Michigan):  1/3 davor, 1/3 danach (5 / 10),
+#      Positionen werden vor C-Terminen nicht automatisch geschlossen.
+_TIER_A_RX = _rx(r"\bcpi\b|non-?\s?farm|federal funds rate|fomc statement|fomc press conference")
+_TIER_B_RX = _rx(r"\bpce\b|\bgdp\b|retail sales|\bppi\b|\bism\b|jolts|fed chair|unemployment rate|"
+                 r"average hourly earnings|fomc (?:meeting )?minutes|economic projections")
+_TIER_FACTORS = {"A": (1.0, 1.0), "B": (2.0 / 3.0, 0.5), "C": (1.0 / 3.0, 1.0 / 3.0)}
+
+
+def event_tier(title: str) -> str:
+    t = str(title or "")
+    if _TIER_A_RX.search(t):
+        return "A"
+    if _TIER_B_RX.search(t):
+        return "B"
+    return "C"
+
+
+def event_window(title: str, before_sec: float, after_sec: float) -> Tuple[float, float, str]:
+    """(Pause davor, Pause danach in Sekunden, Stufe) für einen High-Impact-Termin."""
+    tier = event_tier(title)
+    fb, fa = _TIER_FACTORS[tier]
+    return before_sec * fb, after_sec * fa, tier
+
+
 class _SourceState:
     def __init__(self, key: str) -> None:
         self.key = key
@@ -1013,6 +1315,7 @@ class NewsMonitor:
             item.update(source=src, impact=c.impact, bias=c.bias, tags=c.tags, severe=c.severe,
                         market_tags=c.market_tags, trump_post=c.trump_post,
                         release_bias=_release_bias(item.get("title") or "") if src == "headlines" else None)
+            _set_severity(item)
             store[ident] = item
             added += 1
         # aufräumen: zu alte / zu viele Einträge
@@ -1166,10 +1469,11 @@ class NewsMonitor:
                 dt = ev["t"] - now                      # > 0: Termin liegt in der Zukunft
                 name = event_title_de(ev["title"], ev["country"])
                 if ev["impact"] == "High":
-                    if -after <= dt <= before:
-                        conds.append(_Cond(2, 0, self._event_reason(name, dt, after), ev["t"] + after,
+                    b_sec, a_sec, tier = event_window(ev["title"], before, after)
+                    if -a_sec <= dt <= b_sec:
+                        conds.append(_Cond(2, 0, self._event_reason(name, dt, a_sec), ev["t"] + a_sec,
                                            "calendar_pre" if dt >= 0 else "calendar_post"))
-                    if s.close_before_high and 0.0 <= dt <= CLOSE_BEFORE_SEC:
+                    if s.close_before_high and tier != "C" and 0.0 <= dt <= CLOSE_BEFORE_SEC:
                         if close_ev is None or ev["t"] < close_ev["t"]:
                             close_ev = ev
                 elif ev["impact"] == "Medium":
@@ -1191,12 +1495,21 @@ class NewsMonitor:
                 posts.extend(self._recent("trump", now, pause))
             if s.headlines:
                 posts.extend(i for i in self._recent("headlines", now, pause) if i.get("trump_post"))
-            stop_posts = [p for p in posts if p.get("market_tags")]
-            if stop_posts:
-                p = max(stop_posts, key=lambda i: i["t"])
+            stop_best: Optional[Tuple[float, Dict[str, Any], int]] = None
+            for p in posts:
+                if not p.get("market_tags"):
+                    continue
+                if "tstop_min" not in p:
+                    _set_severity(p)
+                mins = int(min(float(p.get("tstop_min") or 0), s.trump_pause_min))
+                until = p["t"] + mins * 60.0
+                if mins > 0 and until > now and (stop_best is None or until > stop_best[0]):
+                    stop_best = (until, p, mins)
+            if stop_best is not None:
+                until, p, mins = stop_best
                 age = max(0.0, now - p["t"])
-                conds.append(_Cond(2, 2, f"Trump-Post {_ago(age)}: {', '.join(p['market_tags'][:3])}",
-                                   max(i["t"] for i in stop_posts) + pause, "trump_market"))
+                conds.append(_Cond(2, 2, f"Trump-Post {_ago(age)} ({', '.join(p['market_tags'][:3])}) – Pause {mins} Min",
+                                   until, "trump_market"))
             if posts:
                 p = max(posts, key=lambda i: i["t"])
                 age = max(0.0, now - p["t"])
@@ -1316,7 +1629,7 @@ class NewsMonitor:
     @staticmethod
     def _event_reason(name: str, dt: float, after: float, word: str = "Pause") -> str:
         if dt > 0:
-            return f"{name} in {_fmt_dur(dt)}"
+            return f"{name} in {_fmt_dur(dt)}" + (f" – Pause bis {_fmt_dur(after)} danach" if word == "Pause" else "")
         if dt == 0:
             return f"{name} jetzt"
         rest = after + dt
@@ -1349,33 +1662,53 @@ class NewsMonitor:
 
     def _headline_conds(self, now: float) -> List[_Cond]:
         conds: List[_Cond] = []
-        stop_win = HEADLINE_STOP_MIN * 60.0
         burst_win = HEADLINE_BURST_WINDOW_MIN * 60.0
-        # Für den Burst auch Schlagzeilen kurz vor dem STOPP-Fenster ansehen
-        recent = [i for i in self._recent("headlines", now, stop_win + burst_win) if i["impact"] == "high"]
+        look = STOP_MIN_CAP * 60.0 + SEV_CLUSTER_WIN_SEC
+        recent = [i for i in self._recent("headlines", now, look) if i["impact"] == "high"]
         if not recent:
             return conds
-        # 1) Eilmeldung / Krieg / Angriff: STOPP 15 Min
-        severe = [i for i in recent if i.get("severe") and now - i["t"] < stop_win]
-        if severe:
-            i = severe[0]                          # neueste
+        for i in recent:
+            if "sev" not in i:
+                _set_severity(i)
+        # 1) Schwere je Meldung -> eigene Pausenlänge (+ Zuschlag, wenn sich die Lage zuspitzt)
+        best: Optional[Tuple[float, Dict[str, Any], float, int, int]] = None
+        for i in recent:
+            sev = float(i.get("sev") or 0.0)
+            if sev < SEV_MIN_STOP:
+                continue
+            n = sum(1 for j in recent if j is not i and 0.0 <= i["t"] - j["t"] <= SEV_CLUSTER_WIN_SEC
+                    and float(j.get("sev") or 0.0) >= SEV_MIN_STOP)
+            score = min(10.0, sev + min(1.5, 0.5 * n))
+            mins = stop_minutes(score)
+            until = i["t"] + mins * 60.0
+            if until > now and (best is None or until > best[0]):
+                best = (until, i, score, mins, n)
+        if best is not None:
+            until, i, score, mins, n = best
             age = max(0.0, now - i["t"])
-            label = "Eilmeldung" if "Eilmeldung" in i.get("tags", []) else "Krisen-Meldung"
-            until = max(x["t"] for x in severe) + stop_win
-            conds.append(_Cond(2, 1, f"{label} {_ago(age)}: {_clean(i['title'], 90)} – Pause noch "
-                                     f"{_fmt_dur(until - now)}", until, "headline_severe"))
-        # 2) >= 2 wichtige Schlagzeilen innerhalb von < 5 Min: STOPP 15 Min ab der zweiten
-        asc = sorted(recent, key=lambda i: i["t"])
-        trigger: Optional[float] = None
+            base = str(i.get("sev_base") or "")
+            label = "Eilmeldung" if base == "Eilmeldung" else ("Krisen-Meldung" if i.get("severe") else "Wichtige Meldung")
+            more = f", {n} weitere Meldung{'en' if n != 1 else ''}" if n else ""
+            conds.append(_Cond(2, 1, f"{label} {_ago(age)} – Pause {mins} Min (Schwere {_de1(score)}/10, "
+                                     f"{severity_label(score)}{more}): {_clean(i['title'], 90)}",
+                               until, "headline_severe"))
+        # 2) Häufung: >= 2 wichtige Schlagzeilen innerhalb von < 5 Min -> kurze Pause 2 Min (ab 4: 3 Min)
+        asc = sorted((i for i in recent if now - i["t"] < burst_win + 60.0 * BURST_STOP_MIN[1]),
+                     key=lambda i: i["t"])
+        burst: Optional[Tuple[float, int, int]] = None
         for j, item in enumerate(asc):
             tj = item["t"]
             n = sum(1 for k in range(j) if tj - asc[k]["t"] < burst_win) + 1
-            if n >= 2 and now - tj < stop_win:
-                trigger = tj
-        if trigger is not None:
-            until = trigger + stop_win
-            conds.append(_Cond(2, 3, f"Mehrere wichtige Schlagzeilen kurz hintereinander – Pause noch "
-                                     f"{_fmt_dur(until - now)}", until, "headline_burst"))
+            if n < 2:
+                continue
+            mins = BURST_STOP_MIN[1] if n >= 4 else BURST_STOP_MIN[0]
+            until = tj + mins * 60.0
+            if until > now and (burst is None or until > burst[0]):
+                burst = (until, n, mins)
+        if burst is not None:
+            until, n, mins = burst
+            conds.append(_Cond(2, 3, f"{n} wichtige Schlagzeilen in 5 Min – kurze Pause {mins} Min", until,
+                               "headline_burst"))
         # 3) wichtige Schlagzeile < 10 Min: VORSICHT
         caution = [i for i in recent if now - i["t"] < HEADLINE_CAUTION_MIN * 60.0]
         if caution:
@@ -1430,9 +1763,10 @@ class NewsMonitor:
         for ev in self._relevant_events(now - max(after, med), now + UPCOMING_HORIZON_SEC):
             dt = ev["t"] - now
             if ev["impact"] == "High":
-                if dt < -after:
+                b_sec, a_sec, _tier = event_window(ev["title"], before, after)
+                if dt < -a_sec:
                     continue
-                active = -after <= dt <= before
+                active = -a_sec <= dt <= b_sec
             else:
                 if dt < -med:
                     continue
@@ -1472,6 +1806,9 @@ class NewsMonitor:
                 "link": i.get("link") or "",
                 "minutes_ago": max(0, int((now - i["t"]) // 60)),
                 "id": i["id"],
+                "severity": round(float(i.get("tsev" if i["source"] == "trump" else "sev") or 0.0), 1),
+                "stop_min": int(i.get("tstop_min" if i["source"] == "trump" else "stop_min") or 0),
+                "severity_text": str(i.get("tsev_txt" if i["source"] == "trump" else "sev_txt") or ""),
             })
         return out
 

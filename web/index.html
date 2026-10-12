@@ -268,6 +268,7 @@
           <h2>Methoden</h2>
           <span class="meta num s-head" id="s-min"></span>
         </div>
+        <div class="m-trig is-empty" id="m-trig"></div>
         <div class="m-list" id="s-models"></div>
         <div class="s-state" id="s-state">—</div>
         <div class="s-foot" id="s-foot"></div>
@@ -328,12 +329,10 @@
       <dt>Steuerung</dt><dd>Start, Pause, Stop und Panik. Darunter wählst du den Einsatz je Trade: 0,5 bis 10 % per Klick oder ein eigener Wert bis 100 % (Feld „Eigen“, mit Enter übernehmen). Läuft der Bot, gilt der neue Wert ab dem nächsten Trade.</dd>
       <dt>Schutz</dt><dd>Vorsichtsstufe, Risiko pro Trade in % und Euro, der zuletzt vom Bot verwendete Einsatz (Bot-Einsatz) samt Grund, die Obergrenze für den Auto-Einsatz, Trades pro Stunde/Tag im Vergleich zum Limit, Verlustserie, Tagesverlust, Trend auf M5/M15 und die letzte Entscheidung des Bots („warum nicht gehandelt“).</dd>
       <dt>Chart</dt><dd>Kursverlauf der letzten Minuten (grün = gestiegen, rot = gefallen). ▲/▼ = Einstiege, Punkte = Ausstiege mit Ergebnis. Bei offener Position: Einstieg, Stop-Loss (rot) und Take-Profit (grün). Umschalter „Kontoverlauf“ zeigt deine Equity-Kurve.</dd>
-      <dt>News</dt><dd>Ampel: <b>Normal</b> = keine besonderen Nachrichten, <b>Vorsicht</b> = halbes Risiko und keine Trades gegen die Gold-Tendenz, <b>Stopp</b> = keine neuen Trades. Darunter: Gold-Tendenz der Schlagzeilen, die nächsten Termine (rot = wichtig) und die neuesten Meldungen von FinancialJuice und Trump. Ein Klick öffnet die Meldung im Browser.
+      <dt>News</dt><dd>Ampel: <b>Normal</b> = keine besonderen Nachrichten, <b>Vorsicht</b> = halbes Risiko und keine Trades gegen die Gold-Tendenz, <b>Stopp</b> = keine neuen Trades. Darunter: Gold-Tendenz der Schlagzeilen, die nächsten Termine (rot = wichtig) und die neuesten Meldungen von FinancialJuice und Trump. Ein Klick öffnet die Meldung im Browser. Wie lange der Bot nach einer Meldung pausiert, richtet sich nach ihrer Schwere (Markierung „Pause x Min“): kleine Ereignisse 2–3 Min, nur echte Eskalationen (z. B. Krieg zwischen Großmächten) deutlich länger.
         Die Auswertung ist eine grobe Stichwort-Heuristik inoffizieller Quellen – Meldungen können verzögert sein.</dd>
-      <dt>Methoden</dt><dd>Die Handelsmethoden des Bots: Breakout (Ausbruch), Reversion (Rücklauf), Pullback (Trend mit Rücksetzer), Range-Ausbruch (Asien-Spanne zur London-Eröffnung) sowie die News-Methoden News-Momentum (nach wichtigen Daten in Richtung der Überraschung) und News-Fade (Überreaktion zurückhandeln).
-        Je nach Lage (normaler Markt, Nachrichten-Fenster, Krisen-Meldung, ruhige Nacht) sind andere Methoden aktiv – die Zeile darunter sagt, warum.
-        <b>Live</b> = handelt mit echtem Einsatz, <b>Lernt 3/10</b> = sammelt noch Schatten-Trades, <b>Wartet</b> = gerade nicht ihre Marktlage, <b>Gesperrt</b> = zu schwach oder gesperrt, <b>Aus</b> = in den Einstellungen abgeschaltet.
-        Treffer und Ø R stammen aus dem Schattenhandel (keine Garantie für die Zukunft). Oben rechts steht das stärkste aktuelle Signal – gehandelt wird erst, wenn der Balken den Strich (Mindest-Signalstärke) erreicht.</dd>
+      <dt>Methoden</dt><dd>14 Handelsmethoden: Breakout (Ausbruch), Reversion (Rücklauf), Pullback, Range-Ausbruch (Asien-Spanne), Liquiditäts-Sweep (Stop-Jagd-Umkehr), Squeeze-Ausbruch (nach Ruhephase), Trend-Dip (RSI-2), Sitzungs-Mittel, NY-Eröffnung, Marken-Abpraller (runde Marken/Pivots), Inside-Bar (M5), RSI-Divergenz sowie News-Momentum und News-Fade.
+        Je nach Lage (Sitzung, Nachrichten, Nacht) sind andere aktiv. Zeigen mehrere Methoden in dieselbe Richtung, steigt der Score (Konsens). Oben steht, welche Methode den offenen bzw. letzten Trade ausgelöst hat; Details je Methode beim Darüberfahren. Punkt grün = handelt live, Zahl = Trefferquote im Schattenhandel bzw. Lernstand.</dd>
       <dt>Journal</dt><dd>Alle abgeschlossenen Trades, der neueste oben. Grund: TP = Gewinnziel, SL = Stop-Loss, Trailing/Einstand = nachgezogener Stop, Zeit-Stopp = Trade lief nicht.</dd>
       <dt>Protokoll</dt><dd>Unten einklappbar: was der Bot gerade tut – Warnungen gelb, Fehler rot.</dd>
     </dl>

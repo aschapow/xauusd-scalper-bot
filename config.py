@@ -192,6 +192,14 @@ class Config:
     method_range: bool = True
     method_news_momentum: bool = True
     method_news_fade: bool = True
+    method_sweep: bool = True
+    method_squeeze: bool = True
+    method_trend_dip: bool = True
+    method_session_mean: bool = True
+    method_ny_open: bool = True
+    method_level: bool = True
+    method_inside_bar: bool = True
+    method_divergence: bool = True
     news_trading: bool = True            # News-Methoden im Fenster nach einer Veröffentlichung
 
     def resolve_distances(self, point: float) -> tuple[float, float]:
@@ -224,7 +232,9 @@ ENV_KEYS = (
     "NEWS_ENABLED", "NEWS_CALENDAR", "NEWS_HEADLINES", "NEWS_TRUMP", "NEWS_BLACKOUT_BEFORE_MIN",
     "NEWS_BLACKOUT_AFTER_MIN", "NEWS_CLOSE_BEFORE_HIGH", "NEWS_TRUMP_PAUSE_MIN",
     "AUTO_RISK", "AUTO_RISK_MAX_PCT", "METHOD_BREAKOUT", "METHOD_REVERSION", "METHOD_PULLBACK", "METHOD_RANGE",
-    "METHOD_NEWS_MOMENTUM", "METHOD_NEWS_FADE", "NEWS_TRADING",
+    "METHOD_NEWS_MOMENTUM", "METHOD_NEWS_FADE", "NEWS_TRADING", "METHOD_SWEEP", "METHOD_SQUEEZE",
+    "METHOD_TREND_DIP", "METHOD_SESSION_MEAN", "METHOD_NY_OPEN", "METHOD_LEVEL", "METHOD_INSIDE_BAR",
+    "METHOD_DIVERGENCE",
 )
 
 
@@ -342,6 +352,14 @@ def load_config() -> Config:
         method_range=_bool("METHOD_RANGE", True),
         method_news_momentum=_bool("METHOD_NEWS_MOMENTUM", True),
         method_news_fade=_bool("METHOD_NEWS_FADE", True),
+        method_sweep=_bool("METHOD_SWEEP", True),
+        method_squeeze=_bool("METHOD_SQUEEZE", True),
+        method_trend_dip=_bool("METHOD_TREND_DIP", True),
+        method_session_mean=_bool("METHOD_SESSION_MEAN", True),
+        method_ny_open=_bool("METHOD_NY_OPEN", True),
+        method_level=_bool("METHOD_LEVEL", True),
+        method_inside_bar=_bool("METHOD_INSIDE_BAR", True),
+        method_divergence=_bool("METHOD_DIVERGENCE", True),
         news_trading=_bool("NEWS_TRADING", True),
     )
     _validate(cfg)

@@ -32,9 +32,10 @@ from __future__ import annotations
 #                          Trefferquote der letzten 20 >= 1/(1+CRV) + 0,05.
 #
 # v3 – mehrere Methoden (signals.ALL_MODELS), jede mit eigenem Schatten-Gate:
-#   * Trendfilter je Methode: Breakout/Pullback nur mit dem Trend (M15 bzw. M5+M15),
-#     Reversion/Range-Ausbruch nie gegen einen klaren M15-Trend, News-Methoden ohne
-#     Trendfilter (die Nachricht bestimmt die Richtung).
+#   * Trendfilter je Methode: Trendfolge (Breakout, Pullback, Trend-Dip, Inside-Bar) nur mit dem
+#     Trend (M15 bzw. M5+M15), alle übrigen (signals.NOT_AGAINST_M15: Reversion, Range, Sweep,
+#     Squeeze, Sitzungs-Mittel, NY-Eröffnung, Marken-Abpraller, RSI-Divergenz) nie gegen einen
+#     klaren M15-Trend, News-Methoden ohne Trendfilter (die Nachricht bestimmt die Richtung).
 #   * News-STOPP: Im Fenster NACH einer wichtigen Veröffentlichung (nur Bedingungen
 #     "calendar_post"/"headline_burst"/"headline_severe") dürfen News-Momentum (bis 20 Min)
 #     und News-Fade (bis 15 Min) trotzdem handeln, wenn NEWS_TRADING an ist – mit halbem
@@ -73,7 +74,7 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from indicators import TrendTracker
 from signals import (ALL_MODELS, FADE_BIAS_BLOCK, FADE_WINDOW_MIN, MODEL_LABELS, NEWS_FADE, NEWS_MODELS,
-                     NEWS_MOMENTUM, NEWS_WINDOW_MIN, RANGE, REVERSION, MarketContext, methods_from_cfg, release_of,
+                     NEWS_MOMENTUM, NEWS_WINDOW_MIN, NOT_AGAINST_M15, MarketContext, methods_from_cfg, release_of,
                      signal_holds)
 
 CAUTION_LEVELS = ("normal", "vorsichtig", "sehr_vorsichtig")
@@ -596,7 +597,7 @@ class TradeGovernor:
         against = "DOWN" if side == "BUY" else "UP"
         if model in NEWS_MODELS:
             return None                      # die Nachricht bestimmt die Richtung
-        if model in (REVERSION, RANGE):
+        if model in NOT_AGAINST_M15:
             s = self.trend.state(15)
             if s is None:
                 return ("M15-Trend noch unbekannt (zu wenig Kursdaten)", "Trend unbekannt") if strict else None

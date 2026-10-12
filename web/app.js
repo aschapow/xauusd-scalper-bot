@@ -2147,7 +2147,7 @@
       '<span class="ttl">' + esc(title) + '</span><span class="in">' + esc(inTxt) + '</span></li>';
   }
   function headlineKey(list) {
-    return list.map(function (h) { h = obj(h); return (h.id || h.time + h.title) + ':' + h.impact + ':' + h.bias; }).join('|');
+    return list.map(function (h) { h = obj(h); return (h.id || h.time + h.title) + ':' + h.impact + ':' + h.bias + ':' + h.stop_min; }).join('|');
   }
   function headlineHTML(h, nowMs) {
     h = obj(h);
@@ -2160,10 +2160,15 @@
     var link = safeLink(h.link);
     var biasHTML = b > 0 ? '<span class="bias up" title="eher positiv für Gold">▲ Gold</span>'
       : b < 0 ? '<span class="bias down" title="eher negativ für Gold">▼ Gold</span>' : '';
+    var stopMin = toNum(h.stop_min), sev = toNum(h.severity);
+    var stopHTML = stopMin !== null && stopMin > 0
+      ? '<span class="hl-stop' + (stopMin >= 10 ? ' big' : '') + '" title="' + esc('Schwere ' + fmt(sev || 0, 1) + '/10' +
+        (h.severity_text ? ' – ' + h.severity_text : '') + '\nDer Bot pausiert nach dieser Meldung ' + stopMin + ' Min.') + '">' +
+        'Pause ' + esc(fmt(stopMin, 0)) + ' Min</span>' : '';
     var inner = '<div class="hl-meta"><span class="src' + (trump ? ' trump' : '') + '">' + (trump ? 'Trump' : 'FJ') + '</span>' +
       '<span class="t">' + esc(d ? fmtWhen(d) : '—') + '</span>' +
       '<i class="imp ' + esc(imp) + '" title="' + (imp === 'high' ? 'hohe Wirkung' : imp === 'medium' ? 'mittlere Wirkung' : 'geringe Wirkung') + '"></i>' +
-      (tags ? '<span class="tg">' + esc(tags) + '</span>' : '') + biasHTML + '</div>' +
+      (tags ? '<span class="tg">' + esc(tags) + '</span>' : '') + stopHTML + biasHTML + '</div>' +
       '<div class="hl-title">' + esc(h.title || '') + '</div>';
     var cls = 'hl ' + (imp === 'high' ? 'high' : imp === 'medium' ? 'medium' : 'low') + (fresh ? ' fresh' : '');
     var tip = (h.title || '') + (link ? '\n\nKlicken öffnet die Meldung im Browser.' : '');
@@ -2228,10 +2233,10 @@
       var cal = obj(srcs.calendar);
       evHTML = '<li class="n-empty">' + (cal.enabled === false ? 'Wirtschaftskalender ausgeschaltet.' : 'Keine wichtigen US-Termine in den nächsten 36 Std.') + '</li>';
     } else {
-      var nShow = S.evAll ? 8 : 3;
+      var nShow = S.evAll ? 8 : 2;
       evHTML = evs.slice(0, nShow).map(function (ev) { return eventRow(ev, nowMs); }).join('') +
-        (evs.length > 3 ? '<li class="more"><button type="button" class="link-btn" data-ev-more="1">' +
-          (S.evAll ? 'Weniger anzeigen' : '+ ' + (Math.min(evs.length, 8) - 3) + ' weitere Termine') + '</button></li>' : '');
+        (evs.length > 2 ? '<li class="more"><button type="button" class="link-btn" data-ev-more="1">' +
+          (S.evAll ? 'Weniger anzeigen' : '+ ' + (Math.min(evs.length, 8) - 2) + ' weitere Termine') + '</button></li>' : '');
     }
     setHTML('n-events', evHTML);
 
@@ -2274,6 +2279,14 @@
     { model: 'Reversion', key: 'METHOD_REVERSION', sc: 'mr', tip: 'Rücklauf: handelt Übertreibungen zurück zur Mitte – vor allem in ruhigen Phasen.' },
     { model: 'Pullback', key: 'METHOD_PULLBACK', sc: 'pb', tip: 'Trend mit Rücksetzer: steigt nach einem Rücksetzer in Richtung des M5/M15-Trends ein.' },
     { model: 'Range-Ausbruch', key: 'METHOD_RANGE', sc: 'rb', tip: 'Ausbruch aus der Asien-Spanne zur London-Eröffnung (07–10 Uhr London-Zeit).' },
+    { model: 'Liquiditäts-Sweep', key: 'METHOD_SWEEP', tip: 'Stop-Jagd-Umkehr: Kurs sticht kurz unter das Tief (über das Hoch) von Vortag, Asien-Spanne oder letzter Stunde und kommt sofort zurück.' },
+    { model: 'Squeeze-Ausbruch', key: 'METHOD_SQUEEZE', tip: 'Erster kräftiger Ausbruch nach mindestens 10 sehr ruhigen Minuten.' },
+    { model: 'Trend-Dip', key: 'METHOD_TREND_DIP', tip: 'Kurzer, übertriebener Rücksetzer (RSI-2) im gleichgerichteten M5/M15-Trend, Einstieg nach Bestätigungs-Kerze.' },
+    { model: 'Sitzungs-Mittel', key: 'METHOD_SESSION_MEAN', tip: 'Rückkehr zum Durchschnittskurs der laufenden Sitzung nach mehr als 2 Standardabweichungen.' },
+    { model: 'NY-Eröffnung', key: 'METHOD_NY_OPEN', tip: 'Ausbruch aus der Spanne 09:30–09:45 New York, gehandelt bis 11:30 NY.' },
+    { model: 'Marken-Abpraller', key: 'METHOD_LEVEL', tip: 'Ablehnungs-Kerze an runder 5-USD-Marke oder Vortags-Pivot, Einstieg nach Bestätigungs-Kerze.' },
+    { model: 'Inside-Bar', key: 'METHOD_INSIDE_BAR', tip: 'Ausbruch aus einer 5-Minuten-Inside-Bar in Trendrichtung.' },
+    { model: 'RSI-Divergenz', key: 'METHOD_DIVERGENCE', tip: 'Neues Hoch/Tief mit schwächerem RSI – Umkehr nach Bestätigungs-Kerze.' },
     { model: 'News-Momentum', key: 'METHOD_NEWS_MOMENTUM', news: true, tip: 'Nach wichtigen Daten in Richtung der Überraschung handeln (2–20 Min nach der Veröffentlichung, halbes Risiko).' },
     { model: 'News-Fade', key: 'METHOD_NEWS_FADE', news: true, tip: 'Überreaktionen nach Nachrichten zurückhandeln (halbes Risiko).' }
   ];
@@ -2324,7 +2337,7 @@
     }
     return { key: 'live', label: 'Live' };
   }
-  function methodHTML(m) {
+  function methodHTML(m, hot) {
     var def = methodDef(m.model), news = isNewsMethod(m, def);
     var st = methodState(m);
     var n = toNum(m.n), need = toNum(m.need), wr = toNum(m.winrate), ex = toNum(m.expectancy_r);
@@ -2332,11 +2345,9 @@
     var why = str(m.why).trim();
     if (!why && st.key === 'learn') why = 'Sammelt Schatten-Trades ohne Geld (' + fmt(n, 0) + ' von ' + fmt(need, 0) + ').';
     if (!why && st.key === 'block' && m.live === false) why = 'Im Schattenhandel noch zu schwach.';
-    var stats = '';
-    if (wr !== null || ex !== null) {
-      stats = '<span class="mt-st num">' + (wr === null ? '—' : esc(fmt(wr, 0)) + ' %') + '<i>·</i>' +
-        '<span class="' + (ex === null ? '' : ex > 0.0001 ? 'up' : ex < -0.0001 ? 'down' : '') + '">' + (ex === null ? '—' : esc(fmtSigned(ex, 2)) + ' R') + '</span></span>';
-    }
+    /* rechts: kurze Kennzahl – Lernstand, sonst Trefferquote */
+    var stat = st.key === 'learn' && n !== null && need ? fmt(n, 0) + '/' + fmt(need, 0)
+      : wr !== null ? fmt(wr, 0) + ' %' : st.key === 'off' ? 'aus' : '';
     var lbl = str(m.label).trim();
     var tip = str(m.model) + (lbl && lbl !== str(m.model) ? ' – ' + lbl : '') + (news ? ' (News-Methode)' : '') + (def ? '\n' + def.tip : '') +
       (toNum(m.risk_factor) !== null && toNum(m.risk_factor) < 0.999 ? '\nRisiko-Faktor ×' + fmt(toNum(m.risk_factor), 1) : '') +
@@ -2344,12 +2355,40 @@
       (m.status && str(m.status) !== why ? '\nQualität: ' + m.status : '') +
       (n !== null ? '\nSchatten-Trades: ' + fmt(n, 0) + (need ? ' (nötig ' + fmt(need, 0) + ')' : '') : '') +
       (wr !== null ? '\nTrefferquote: ' + fmt(wr, 0) + ' %' : '') + (ex !== null ? '\nØ Ergebnis: ' + fmtSigned(ex, 2) + ' R (Vielfaches des Risikos)' : '');
-    return '<div class="mt st-' + st.key + (news ? ' news' : '') + '" title="' + esc(tip) + '">' +
-      '<div class="mt-top"><span class="mt-name">' + esc(m.model) + '</span>' +
+    var exCls = ex === null ? '' : ex > 0.0001 ? ' up' : ex < -0.0001 ? ' down' : '';
+    return '<div class="mt st-' + st.key + (news ? ' news' : '') + (hot ? ' hot' : '') + '" title="' + esc(tip) + '">' +
+      '<i class="mt-dot" aria-label="' + esc(st.label || '') + '"></i>' +
+      '<span class="mt-name">' + esc(m.model) + '</span>' +
       (news ? '<span class="mt-news" aria-label="News-Methode">' + icon('news') + '</span>' : '') +
-      '<span class="mt-sp"></span>' + stats +
-      (st.label ? '<span class="mt-badge b-' + st.key + '">' + esc(st.label) + '</span>' : '') + '</div>' +
-      (why ? '<div class="mt-why">' + esc(why) + '</div>' : '') + '</div>';
+      (stat ? '<span class="mt-st num' + exCls + '">' + esc(stat) + '</span>' : '') + '</div>';
+  }
+  /* Auslöser: offener bzw. letzter Bot-Trade (Methode, Grund, Konsens) oder aktueller Kandidat */
+  function triggerInfo(s, g) {
+    var le = g ? objOrNull(g.last_entry) : null;
+    var pos = arr(s.positions).filter(function (p) { return p && p.bot !== false && p.model && p.model !== 'Extern'; })[0] || null;
+    if (le && le.model) {
+      var open = !!(pos && toNum(pos.ticket) !== null && toNum(pos.ticket) === toNum(le.ticket));
+      return { kind: open ? 'open' : 'last', model: str(le.model), side: str(le.side), why: str(le.why), time: le.time,
+        score: toNum(le.score), conf: arr(le.confluence).map(String), opp: arr(le.opposed).map(String), rr: toNum(le.rr) };
+    }
+    if (pos) return { kind: 'open', model: str(pos.model), side: str(pos.side), why: '', conf: [], opp: [] };
+    if (g && g.pending) return { kind: 'pending', text: str(g.pending) };
+    return null;
+  }
+  function triggerHTML(t) {
+    if (!t) return '<div class="m-trig-empty" title="Hier steht, welche Methode den offenen bzw. letzten Bot-Trade ausgelöst hat.">Auslöser: noch kein Bot-Trade in dieser Sitzung</div>';
+    if (t.kind === 'pending') return '<div class="m-trig-h"><span class="m-trig-k">Signal prüft</span><span class="m-trig-v">' + esc(t.text) + '</span></div>';
+    var up = t.side === 'BUY';
+    var when = t.time ? fmtClock(t.time, false) : '';
+    var bits = [];
+    if (t.why) bits.push(t.why);
+    if (t.conf && t.conf.length) bits.push('bestätigt von ' + t.conf.join(', '));
+    if (t.model !== 'Manuell' && t.score !== null && t.score !== undefined) bits.push('Score ' + fmt(t.score, 2));
+    if (t.rr) bits.push('CRV ' + fmt(t.rr, 1));
+    return '<div class="m-trig-h"><span class="m-trig-k">' + (t.kind === 'open' ? 'Offen' : 'Zuletzt') + '</span>' +
+      '<span class="side ' + (up ? 'buy' : 'sell') + '">' + (up ? '▲ KAUF' : '▼ VERKAUF') + '</span>' +
+      '<b class="m-trig-m">' + esc(t.model) + '</b>' + (when ? '<span class="m-trig-meta num">' + esc(when) + '</span>' : '') + '</div>' +
+      (bits.length ? '<div class="m-trig-why">' + esc(bits.join(' · ')) + '</div>' : '');
   }
   /* Stärkstes aktuelles Signal (nur, wo der Server Werte liefert) */
   function bestSignal(sc, rows) {
@@ -2376,17 +2415,31 @@
     var min = sc ? toNum(sc.min_score) : null;
     var classic = (g && g.strategy === 'breakout') || s.strategy === 'breakout';
     var rows = methodRows(g);
+    var trig = triggerInfo(s, g);
+    var hotKey = trig && trig.model ? mKey(trig.model) : '';
     var html;
     if (classic && !sc && !(g && (arr(g.methods).length || arr(g.quality).length))) {
       rows = [];
       html = '<div class="q-empty">Klassischer Modus – Methoden und Qualitätskontrolle gibt es nur im adaptiven Modus.</div>';
     } else if (!rows.length) {
       html = '<div class="q-empty">' + (g ? 'Keine Methoden-Daten vom Bot.' : '—') + '</div>';
-    } else html = rows.map(methodHTML).join('');
+    } else html = rows.map(function (m) { return methodHTML(m, hotKey && mKey(m.model) === hotKey); }).join('');
     setHTML('s-models', html);
+    var trEl = $('m-trig');
+    if (trEl) {
+      setHTML(trEl, triggerHTML(trig));
+      setCls(trEl, 'm-trig' + (trig && trig.kind === 'open' ? ' is-open' : '') + (trig ? '' : ' is-empty'));
+      trEl.title = trig && trig.model ? (trig.kind === 'open' ? 'Offener Trade' : 'Letzter Bot-Trade') + ': ' + trig.model +
+        (trig.why ? '\nAuslöser: ' + trig.why : '') + (trig.conf && trig.conf.length ? '\nGleiche Richtung zeigten: ' + trig.conf.join(', ') : '') +
+        (trig.opp && trig.opp.length ? '\nGegen-Signal: ' + trig.opp.join(', ') : '') : '';
+    }
     var nAct = rows.filter(function (m) { return methodState(m).key === 'live'; }).length;
     var hasLiveData = rows.some(function (m) { return !m.stopped; });
     var sumTxt = hasLiveData && rows.length ? nAct + ' von ' + rows.length + ' Methoden handeln gerade live.' : '';
+    var cnt = {};
+    rows.forEach(function (m) { var k = methodState(m).key; cnt[k] = (cnt[k] || 0) + 1; });
+    var sumParts = [['live', 'live'], ['learn', 'lernen'], ['wait', 'warten'], ['block', 'gesperrt'], ['off', 'aus']]
+      .filter(function (x) { return cnt[x[0]]; }).map(function (x) { return '<span class="ms-' + x[0] + '"><i></i>' + cnt[x[0]] + ' ' + x[1] + '</span>'; });
 
     /* Kopfzeile: stärkstes aktuelles Signal (Balken mit Markierung = Mindest-Signalstärke) */
     var b = sc ? bestSignal(sc, rows) : null, head = '';
@@ -2415,12 +2468,13 @@
     show(stEl, !!inner);
 
     var st = objOrNull(s.stats), foot = [];
+    if (hasLiveData && sumParts.length && !inner) foot.push('<span class="m-sum">' + sumParts.join('') + '</span>');
     var sk = st ? obj(st.skipped) : {};
     var keys = Object.keys(sk).filter(function (k) { return isNum(sk[k]) && sk[k] > 0; }).sort(function (a, b) { return sk[b] - sk[a]; });
-    if (keys.length) foot.push('Ausgelassen: ' + keys.slice(0, 4).map(function (k) { return esc(k) + ' <b>' + esc(fmt(sk[k], 0)) + '</b>'; }).join(' · '));
+    if (keys.length && !foot.length && !inner) foot.push('Ausgelassen: ' + keys.slice(0, 4).map(function (k) { return esc(k) + ' <b>' + esc(fmt(sk[k], 0)) + '</b>'; }).join(' · '));
     var fEl = $('s-foot');
     setHTML(fEl, foot.map(function (x) { return '<div>' + x + '</div>'; }).join(''));
-    fEl.title = keys.length ? 'Nicht gehandelte Signale und warum:\n' + keys.map(function (k) { return k + ': ' + sk[k]; }).join('\n') : '';
+    fEl.title = (sumTxt ? sumTxt + '\n' : '') + (keys.length ? 'Nicht gehandelte Signale und warum:\n' + keys.map(function (k) { return k + ': ' + sk[k]; }).join('\n') : '');
   }
 
   function renderLogStat() {
