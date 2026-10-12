@@ -220,6 +220,9 @@ class AppServer:
         r.add_post("/api/trade", self.api_trade)
         r.add_post("/api/settings", self.api_settings_post)
         r.add_post("/api/notice/ack", self.api_notice_ack)
+        r.add_post("/api/learning/reset", self.api_learning_reset)
+        r.add_post("/api/ai/analyze", self.api_ai_analyze)
+        r.add_get("/api/ai/report", self.api_ai_report)
         r.add_post("/api/server/quit", self.api_quit)
         r.add_get("/ws", self.ws_handler)
         return app
@@ -391,6 +394,21 @@ class AppServer:
     async def api_notice_ack(self, request: web.Request) -> web.Response:
         await self._body(request)
         return self._reply(await self.runtime.ack_notice())
+
+    async def api_learning_reset(self, request: web.Request) -> web.Response:
+        await self._body(request)
+        return self._reply(await self.runtime.learning_reset())
+
+    async def api_ai_analyze(self, request: web.Request) -> web.Response:
+        await self._body(request)
+        return self._reply(await self.runtime.ai_analyze("manual"))
+
+    async def api_ai_report(self, request: web.Request) -> web.Response:
+        # nur mit Token (Statistiken bleiben auf diesem Mac)
+        if not self._token_ok(request.headers.get("X-Token") or request.query.get("token")):
+            return self._deny("Zugriff verweigert (Token fehlt oder ist falsch) – bitte die Seite neu laden.")
+        info = self.runtime._ai_info() or {}
+        return self._reply({"ok": True, "report": info.get("last")})
 
     async def api_quit(self, request: web.Request) -> web.Response:
         await self._body(request)

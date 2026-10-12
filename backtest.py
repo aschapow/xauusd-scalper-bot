@@ -543,6 +543,15 @@ def print_details(bt: Backtest) -> None:
             parts.append(f"{x['model']}: {x['n']} Ergebnisse, Treffer {wr}, "
                          f"Ø {de(x['expectancy_r'], 2, sign=True)} R → {x['status']}")
         extra.append("    Schattenhandel: " + " | ".join(parts))
+    learner = getattr(bt.gov, "learner", None) if bt.gov is not None else None
+    if learner is not None and bt.v3:
+        try:
+            snap = learner.snapshot()
+            adj = [f"{a.get('model')}: {a.get('text')}" for a in (snap.get("adjustments") or [])[:6]]
+            extra.append(f"    Lernen ({'an' if getattr(bt.cfg, 'learning_enabled', True) else 'nur beobachtend'}): "
+                         f"{snap.get('experiences', 0)} Erfahrungen – " + (" | ".join(adj) if adj else "noch keine Anpassung"))
+        except Exception as exc:  # pragma: no cover
+            extra.append(f"    Lernen: Fehler {exc!r}")
     if bt.halts:
         extra.append("    Stopps: " + "; ".join(bt.halts[:6]) + (" …" if len(bt.halts) > 6 else ""))
     if extra:
@@ -579,8 +588,11 @@ def compare_variants(eurusd: float) -> List[Tuple[str, Any, bool, bool]]:
         ("v2 normal (Breakout+Reversion, 1 %)", replace(base, caution_level="normal"), True, False),
         ("v2 vorsichtig (Breakout+Reversion, 1 %)", replace(base, caution_level="vorsichtig"), True, False),
         ("v3 normal (4 Methoden wie bisher)", replace(base, caution_level="normal", **v3_four), True, True),
-        ("v4 normal (alle 12 Methoden + Konsens)", replace(base, caution_level="normal"), True, True),
-        ("v4 vorsichtig (alle Methoden)", replace(base, caution_level="vorsichtig"), True, True),
+        ("v4 normal (alle 12 Methoden, ohne Lernen)", replace(base, caution_level="normal", learning_enabled=False),
+         True, True),
+        ("v5 normal + Lernen", replace(base, caution_level="normal"), True, True),
+        ("v5 vorsichtig + Lernen", replace(base, caution_level="vorsichtig"), True, True),
+        ("v4 vorsichtig (ohne Lernen)", replace(base, caution_level="vorsichtig", learning_enabled=False), True, True),
         ("v4 sehr vorsichtig (alle Methoden)", replace(base, caution_level="sehr_vorsichtig"), True, True),
     ] + singles
 

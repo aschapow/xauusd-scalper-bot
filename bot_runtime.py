@@ -48,6 +48,12 @@ from strategy import ScalpingEngine
 from tg_notify import APP_KEYS as TELEGRAM_KEYS
 from tg_notify import TelegramNotifier
 
+try:  # v5: optionale KI-Analyse (Claude) – der Server läuft auch ohne
+    from ai_coach import AICoach
+except Exception:  # pragma: no cover
+    AICoach = None  # type: ignore[assignment,misc]
+AI_DAILY_HOUR = 23            # tägliche KI-Analyse ab 23 Uhr Ortszeit (nach Handelsschluss New York)
+
 try:
     from rich.text import Text as _RichText
 except Exception:  # pragma: no cover - rich ist Pflicht-Abhängigkeit
@@ -295,7 +301,19 @@ class BotRuntime:
                                          trades=lambda: self._journal().trades, account=self._tg_account,
                                          running=lambda: bool(self._want_running),
                                          is_sim=lambda: self._journal_key() == "sim", save_chat=self._tg_save_chat,
-                                         state_path=self.data_dir / "telegram_state.json")
+                                         state_path=self.data_dir / "telegram_state.json",
+                                         learning=self._learning_lines)
+        self._learn_last: Optional[Dict[str, Any]] = None     # letzter Lern-Stand (auch bei gestopptem Bot)
+        self.ai: Any = None
+        if AICoach is not None:
+            try:
+                self.ai = AICoach(get_app=lambda: self.settings.get("app") or {}, data_dir=self.data_dir,
+                                  summary=self._learning_summary, trades=lambda: self._journal().trades,
+                                  is_sim=lambda: self._journal_key() == "sim")
+            except Exception as exc:  # pragma: no cover
+                log.warning("KI-Analyse nicht verfügbar: %r", exc)
+        self._ai_task: Optional["asyncio.Task[Any]"] = None
+        self._ai_daily_done: Optional[str] = None
         self._news_level_seen: Optional[str] = None
         self._news_stop_announced = False
         self._rate: Dict[str, float] = {}
@@ -376,6 +394,7 @@ class BotRuntime:
         except Exception as exc:  # pragma: no cover - Telegram darf den Server nie verhindern
             log.warning("Telegram konnte nicht gestartet werden: %r", exc)
         self._monitor_task = asyncio.ensure_future(self._monitor())
+        self._ai_task = asyncio.ensure_future(self._ai_daily_loop())
 
     async def shutdown(self) -> None:
         """Server-Ende: Bot stoppen (inkl. Brücke, Wachhalten). Deckel-Modus bleibt wie eingestellt."""
@@ -389,6 +408,10 @@ class BotRuntime:
             await self.telegram.stop()
         except Exception:  # pragma: no cover
             pass
+        if self._ai_task is not None:
+            self._ai_task.cancel()
+            await asyncio.gather(self._ai_task, return_exceptions=True)
+            self._ai_task = None
         if self._monitor_task is not None:
             self._monitor_task.cancel()
             await asyncio.gather(self._monitor_task, return_exceptions=True)
@@ -654,6 +677,134 @@ class BotRuntime:
             return None
         return {"balance": _num(getattr(acc, "balance", None), 2), "equity": _num(getattr(acc, "equity", None), 2),
                 "currency": str(getattr(acc, "currency", "") or "")}
+
+    # =========================================================================
+    #  Lernen (v5) und KI-Analyse
+    # =========================================================================
+    def _learn_path(self, sim: bool) -> Path:
+        return self.data_dir / ("learner_sim.json" if sim else "learner.json")
+
+    def _live_learner(self) -> Any:
+        engine = self.engine
+        if engine is None or not self._engine_live:
+            return None
+        return getattr(getattr(engine, "governor", None), "learner", None)
+
+    def _offline_learner(self) -> Any:
+        """Lern-Stand aus der Datei (Bot gestoppt) – nur lesen."""
+        try:
+            from learner import Learner
+            return Learner(self._learn_path(self._journal_key() == "sim"))
+        except Exception:
+            return None
+
+    def _learning_info(self) -> Optional[Dict[str, Any]]:
+        learner = self._live_learner()
+        if learner is not None:
+            try:
+                snap = learner.snapshot()
+                if isinstance(snap, dict):
+                    snap = dict(snap)
+                    snap["running"] = True
+                    self._learn_last = snap
+                    return snap
+            except Exception as exc:  # pragma: no cover
+                log.debug("Lern-Snapshot fehlgeschlagen: %r", exc)
+        if self._learn_last is None:
+            off = self._offline_learner()
+            if off is not None:
+                try:
+                    self._learn_last = dict(off.snapshot())
+                except Exception:
+                    self._learn_last = None
+        if self._learn_last is None:
+            return None
+        out = dict(self._learn_last)
+        out["running"] = False
+        return out
+
+    def _learning_summary(self) -> Dict[str, Any]:
+        learner = self._live_learner() or self._offline_learner()
+        if learner is None:
+            return {}
+        try:
+            return learner.summary()
+        except Exception:
+            return {}
+
+    def _learning_lines(self) -> List[str]:
+        info = self._learning_info() or {}
+        out = []
+        for a in (info.get("adjustments") or [])[:3]:
+            if isinstance(a, dict) and a.get("text"):
+                out.append(f"{a.get('model') or ''}: {a['text']}".strip(": "))
+        return out
+
+    async def learning_reset(self) -> Dict[str, Any]:
+        """Gelerntes vergessen (aktuelles Konto bzw. Simulator)."""
+        learner = self._live_learner() or self._offline_learner()
+        if learner is None:
+            return {"ok": False, "error": "Lernmodul nicht verfügbar"}
+        try:
+            learner.reset()
+        except Exception as exc:
+            return {"ok": False, "error": f"Zurücksetzen fehlgeschlagen: {exc}"}
+        self._learn_last = None
+        log.info("Gelerntes zurückgesetzt – der Bot sammelt neu Erfahrung")
+        return {"ok": True, "message": "Gelerntes gelöscht – der Bot sammelt ab jetzt neu Erfahrung."}
+
+    def _ai_info(self) -> Optional[Dict[str, Any]]:
+        if self.ai is None:
+            return {"enabled": False, "available": False, "state": "nicht installiert"}
+        try:
+            info = dict(self.ai.status())
+            last = self.ai.last_report()
+            if isinstance(last, dict):
+                last = dict(last)
+                last["text"] = str(last.get("text") or "")[:4000]
+            info["last"] = last
+            info["available"] = True
+            return info
+        except Exception as exc:  # pragma: no cover
+            return {"enabled": False, "available": False, "state": f"Fehler: {exc}"}
+
+    async def ai_analyze(self, reason: str = "manual") -> Dict[str, Any]:
+        if self.ai is None:
+            return {"ok": False, "error": "KI-Analyse ist nicht installiert (bitte install_app.sh neu ausführen)."}
+        if not self.ai.enabled():
+            return {"ok": False, "error": "KI-Analyse ist aus oder es fehlt der API-Schlüssel (Einstellungen → "
+                                          "KI-Analyse)."}
+        try:
+            ok, text = await self.ai.analyze(reason)
+        except Exception as exc:
+            return {"ok": False, "error": f"KI-Analyse fehlgeschlagen: {type(exc).__name__}"}
+        if not ok:
+            return {"ok": False, "error": text}
+        if reason == "daily":
+            self.telegram.ai_report(text)
+        info = self._ai_info() or {}
+        return {"ok": True, "message": "KI-Analyse fertig.", "report": info.get("last")}
+
+    async def _ai_daily_loop(self) -> None:
+        """Einmal am Tag nach Handelsschluss New York (ab 23 Uhr Ortszeit) automatisch analysieren."""
+        while True:
+            try:
+                await asyncio.sleep(60.0)
+                app = self.settings.get("app") or {}
+                if self.ai is None or not app.get("ai_enabled") or not app.get("ai_daily", True):
+                    continue
+                now = datetime.now()
+                day = now.date().isoformat()
+                if now.hour < AI_DAILY_HOUR or self._ai_daily_done == day or not self.ai.enabled():
+                    continue
+                self._ai_daily_done = day
+                res = await self.ai_analyze("daily")
+                if not res.get("ok"):
+                    log.warning("Tägliche KI-Analyse: %s", res.get("error"))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # pragma: no cover - darf nie sterben
+                log.debug("KI-Tagesanalyse: %r", exc)
 
     async def _tg_save_chat(self, chat_id: str) -> None:
         """Automatisch erkannte Telegram-Chat-ID dauerhaft speichern."""
@@ -1061,7 +1212,8 @@ class BotRuntime:
         engine = ScalpingEngine(cfg, bridge,
                                 shadow_path=self.data_dir / ("shadow_sim.jsonl" if sim else "shadow.jsonl"),
                                 guard_state_path=self.data_dir / ("guard_state_sim.json" if sim
-                                                                  else "guard_state.json"))
+                                                                  else "guard_state.json"),
+                                learn_path=self._learn_path(sim))
         engine.news_provider = self.news.assess if getattr(cfg, "news_enabled", True) else None
         engine.paused = self._paused
         self.engine = engine
@@ -1551,6 +1703,8 @@ class BotRuntime:
             "app": self._safe(self._app_info),
             "guard": self._safe(self._guard_info, engine),
             "news": self._safe(self._news_info),
+            "learning": self._safe(self._learning_info),
+            "ai": self._safe(self._ai_info),
             "notice": str(self.settings.get("notice") or ""),
             "uptime_sec": int(mono - self._started_mono) if self._started_mono is not None else 0,
             "server_time": datetime.now().astimezone().isoformat(timespec="seconds"),

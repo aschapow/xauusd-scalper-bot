@@ -50,7 +50,7 @@ SCHEMA_VERSION = 2
 
 PASSWORD_SET = "__gespeichert__"   # Platzhalter: Passwort vorhanden, wird nie an die Oberfläche geschickt
 GROUPS = ["Verbindung", "Strategie", "Methoden", "Risiko & Geld", "Vorsicht & Qualität", "News",
-          "Positions-Management", "Telegram", "App & Mac"]
+          "Positions-Management", "Lernen", "KI-Analyse", "Telegram", "App & Mac"]
 
 SESSIONS = [
     {"value": "ASIA", "label": "Nacht (Asien)"},
@@ -469,6 +469,37 @@ SCHEMA: List[Dict[str, Any]] = [
            "Offene Bot-Positionen schließen, wenn der Bot gestoppt oder die App beendet wird. "
            "Aus: Positionen bleiben mit SL/TP beim Broker geschützt offen.",
            "bool", _env_bool("CLOSE_ON_EXIT", False)),
+
+    # --- Lernen (v5, learner.py) -------------------------------------------------------------
+    _field("LEARNING_ENABLED", "Lernen", "Aus Erfahrung lernen",
+           "Der Bot verfolgt jedes Signal ohne Geld mit und merkt sich, in welcher Lage welche Methode gewinnt "
+           "oder verliert. Gelerntes macht ihn nur wählerischer: Er lässt Signale in Lagen aus, in denen eine "
+           "Methode nachweislich verliert, und handelt dort erst wieder, wenn die Probe-Ergebnisse besser werden. "
+           "Er erhöht dadurch nie den Einsatz. Aus: Er sammelt weiter Erfahrung, wendet aber nichts an.",
+           "bool", _env_bool("LEARNING_ENABLED", True), enabled_if={"key": "STRATEGY_MODE", "value": "adaptive"}),
+    _field("LEARNING_SLTP", "Lernen", "Stop-Loss/Ziel aus Erfahrung anpassen",
+           "Für jedes Signal rechnet der Bot nebenbei 20 Varianten mit engerem/weiterem Stop und Ziel durch. "
+           "Zeigt sich über viele Signale eindeutig eine bessere Variante, nutzt er sie (Stop 0,75–1,5×, Ziel "
+           "0,75–2×; das Chance/Risiko-Minimum gilt weiter, der Geld-Einsatz je Trade bleibt gleich).",
+           "bool", _env_bool("LEARNING_SLTP", True),
+           enabled_if={"STRATEGY_MODE": "adaptive", "LEARNING_ENABLED": True}),
+
+    # --- KI-Analyse (v5, ai_coach.py) ----------------------------------------------------------
+    _field("ai_enabled", "KI-Analyse", "KI-Analyse mit Claude",
+           "Optional: Einmal am Tag (und auf Knopfdruck) schaut sich die KI Claude deine Trades und das Gelernte "
+           "an und schreibt dir auf Deutsch, was gut und schlecht lief und was du an den Einstellungen ändern "
+           "könntest. Sie ändert selbst nichts am Bot. Braucht einen eigenen API-Schlüssel von "
+           "console.anthropic.com (kostenpflichtig, je Analyse wenige Cent). Übertragen werden nur Statistiken, "
+           "keine Kontonummer und keine Zugangsdaten.",
+           "bool", False, scope="app"),
+    _field("ai_api_key", "KI-Analyse", "API-Schlüssel (Anthropic)",
+           "Beginnt mit sk-ant-… Wird nur lokal gespeichert und nie wieder angezeigt. Leer lassen = bisherigen "
+           "Schlüssel behalten.",
+           "password", "", scope="app", enabled_if={"key": "ai_enabled", "value": True}),
+    _field("ai_daily", "KI-Analyse", "Täglich automatisch",
+           "Nach Handelsschluss in New York (ca. 23 Uhr) eine Analyse erstellen – sie erscheint in der App und, "
+           "falls eingerichtet, in Telegram.",
+           "bool", True, scope="app", enabled_if={"key": "ai_enabled", "value": True}),
 
     # --- Telegram (v4, tg_notify.py) -------------------------------------------------------
     _field("telegram_enabled", "Telegram", "Telegram-Nachrichten",

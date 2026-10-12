@@ -12,6 +12,17 @@ Desktop-App und Text-Dashboard.
 > Vorteil**; die neue Positionsgröße hat den Verlust pro Stop-Loss aber von mehreren hundert auf
 > ca. 10–15 € begrenzt. Scalping-Ergebnisse hängen stark von Spread, Slippage und Broker-Ausführung ab.
 
+## Neu in Version 5 – Lernen aus Erfahrung (+ optionale KI-Analyse)
+
+* Der Bot **lernt nebenbei aus jedem Signal**: Jedes bestätigte Signal wird ohne Geld mitverfolgt –
+  zusätzlich mit 20 Varianten von Stop-Loss und Ziel. Daraus lernt er je Methode, in welcher Lage
+  (Sitzung, Trend, Schwankung, Spread, News, Konsens) sie gewinnt oder verliert und welche SL/TP-Größe
+  besser gewesen wäre. Details unter [Lernen aus Erfahrung](#lernen-aus-erfahrung).
+* Gelerntes macht ihn **nur wählerischer** und passt SL/TP in festen Grenzen an – es erhöht nie den
+  Einsatz und hebelt keine Schutzregel aus. Dashboard-Karte **Lernen** zeigt, was er gelernt hat.
+* Optional: **KI-Analyse mit Claude** (eigener API-Schlüssel nötig) – einmal täglich bzw. auf Knopfdruck
+  eine verständliche Auswertung auf Deutsch mit Vorschlägen für deine Einstellungen (auch per Telegram).
+
 ## Neu in Version 4 – genaue News-Pausen, 14 Methoden, Telegram
 
 * **News-Pause je nach Schwere der Meldung** statt pauschal 15 Minuten: Jede wichtige Schlagzeile bekommt
@@ -311,6 +322,41 @@ Entspannung. Pause = 2 × 1,5^(Schwere − 2) Minuten (Schwere 2 → 2 min, 4 �
   bei Fehlern wird bis 10 min gewartet. Ausschalten: Einstellungen → News oder `NEWS_ENABLED=false`.
 * Am Wochenende gibt es oft noch keinen Kalender der Folgewoche – dann ist die Terminliste leer.
 
+## Lernen aus Erfahrung
+
+`learner.py` (Einstellungen → **Lernen**, `LEARNING_ENABLED` / `LEARNING_SLTP`):
+
+* **Erfahrungen sammeln:** Jedes bestätigte Signal (dieselben wie im Schattenhandel, max. 1 offenes je
+  Methode) wird Tick für Tick bis zum Ende verfolgt – mit dem Original-SL/TP und 20 Varianten (Stop
+  0,75–1,5×, Ziel 0,75–2×). Gespeichert in `logs/learner.json` (Simulator: `logs/learner_sim.json`).
+* **Lage-Statistik:** Je Methode und Lage (Sitzung, mit/gegen M15-Trend, Schwankung, Spread-Anteil,
+  News, Konsens) ein vorsichtig geschätzter Durchschnitt in R (neuere Erfahrungen zählen mehr, kleine
+  Stichproben werden stark zur Null gezogen). Verliert eine Methode in einer Lage über genug Signale
+  deutlich, wird sie dort **live gesperrt** – im Schatten läuft sie weiter, damit die Sperre wieder
+  fallen kann, wenn es besser wird.
+* **Treffer-Modell:** Eine kleine logistische Regression schätzt die Gewinnchance je Signal. Sie wirkt
+  erst, wenn sie im laufenden Vorab-Test (vorhersagen, dann lernen) nachweislich besser ist als die
+  einfache Trefferquote der Methode.
+* **Stop/Ziel:** Eine SL/TP-Variante wird nur übernommen, wenn sie über viele Signale **gepaart** (dieselben
+  Signale) klar besser war; das Chance/Risiko-Minimum (MIN_RR) gilt weiter, der Geld-Einsatz je Trade
+  bleibt durch die risikobasierte Lot-Größe gleich.
+* **Grenzen:** Gelerntes wirkt nur auf den Live-Handel und macht den Bot wählerischer; es schaltet keine
+  Methode ein, handelt nie im News-Stopp und erhöht nie den Einsatz (der Auto-Einsatz rechnet mit dem
+  unveränderten Score). Fehler im Lernmodul stoppen nie den Handel. „Zurücksetzen“ in der Lernen-Karte
+  löscht das Gelernte.
+* **Ehrlich:** Lernen braucht viele Signale (Tage bis Wochen) und findet nur, was in den Daten steckt –
+  es macht aus einer Methode ohne Vorteil keine Gewinnmaschine. Die Regeln sind so streng gewählt, dass
+  sie bei reinem Zufall praktisch nie anschlagen.
+
+### KI-Analyse (optional, Claude)
+
+Einstellungen → **KI-Analyse**: einschalten und einen API-Schlüssel von console.anthropic.com eintragen
+(kostenpflichtig, je Analyse wenige Cent). Einmal täglich nach Handelsschluss (ca. 23 Uhr) und auf
+Knopfdruck („KI-Analyse“ in der Lernen-Karte) bekommt Claude die Statistiken der letzten Tage und das
+Gelernte (keine Kontonummer, keine Zugangsdaten) und schreibt eine kurze Auswertung auf Deutsch: was gut
+und schlecht lief, was der Bot schon selbst angepasst hat und welche Einstellungen du ändern könntest.
+Die KI ändert selbst nichts am Bot. Die tägliche Analyse kommt auch per Telegram.
+
 ## Telegram
 
 Der Bot schickt dir auf Wunsch Nachrichten aufs Handy (nur senden – über Telegram kann niemand den Bot
@@ -366,6 +412,8 @@ Schattenhandel positiv war; der Auto-Einsatz hat folgerichtig nie erhöht. Der S
 | `guard.py` | TradeGovernor: Vorsichtsstufen, Limits, Verlust-Bremse, Trendfilter, Schattenhandel, Risiko-Lot |
 | `news.py` | News-Monitor: Kalender, FinancialJuice, Trump-Posts, Bewertung NORMAL/VORSICHT/STOPP, Schweregrad → Pausen-Minuten |
 | `tg_notify.py` | Telegram-Nachrichten: +/− je Trade, Bericht je Handelszone, Tagesbericht, Warnungen |
+| `learner.py` | Lernen aus Erfahrung: Lage-Statistik, Treffer-Modell, SL/TP-Varianten (v5) |
+| `ai_coach.py` | Optionale KI-Analyse mit Claude (eigener API-Schlüssel) (v5) |
 | `backtest.py` | Rücktest alt vs. neu auf echten Gold-Minutenkerzen |
 | `mt5_bridge.py` | MT5-Schnittstelle: native API, mt5linux, eigene Socket-Brücke, Simulator |
 | `strategy.py` | Tick-Loop, Breakout-Detektor (O(1)), Bracket-Ausführung, Trailing, Statistik |

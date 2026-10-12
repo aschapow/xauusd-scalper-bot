@@ -49,6 +49,14 @@ from __future__ import annotations
 #     nie unter dem Grund-Einsatz und nie über max(Grund, AUTO_RISK_MAX_PCT). Schatten-Ergebnisse
 #     sind eine Messung der Vergangenheit – keine Garantie.
 #
+# v5 – Lernen aus Erfahrung (learner.py, optional): Jedes bestätigte Signal wird – wie ein
+#   Schattentrade – als "Erfahrung" mitverfolgt (inkl. einer Reihe alternativer SL/TP-Varianten).
+#   Gelerntes wirkt erst NACH dem Schattentrade und nur auf den Live-Handel: Sperre in Lagen, in denen
+#   eine Methode nachweislich verliert, kleiner Score-Zu-/Abschlag, angepasste SL/TP-Faktoren (nur wenn
+#   das CRV weiter MIN_RR erfüllt). So sammelt der Bot auch in gesperrten Lagen weiter Erfahrung, kann
+#   eine Sperre also wieder aufheben. Der Auto-Einsatz rechnet weiter mit dem UNVERÄNDERTEN Score.
+#   Lern-Fehler stoppen nie den Handel (werden abgefangen).
+#
 # Manuelle Trades zählen nicht für die Frequenz und nicht für die Verlustserie.
 # Zustand (Trades heute, Verlustserie, Pausen) wird optional in einer kleinen
 # JSON-Datei gespeichert, damit ein Neustart die Bremsen nicht aushebelt.
@@ -67,7 +75,7 @@ import json
 import math
 import os
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
@@ -317,6 +325,8 @@ class _Candidate:
     timeout_sec: float
     session: str = ""
     obs: int = 1
+    advice: Any = None            # v5: Lern-Empfehlung (einmal je Kandidat berechnet)
+    learned: bool = False         # Erfahrung für diesen Kandidaten schon angelegt
 
 
 # =============================================================================
@@ -483,7 +493,7 @@ class ShadowBook:
 # =============================================================================
 class TradeGovernor:
     def __init__(self, cfg: Any, data_path: Optional[Path] = None, state_path: Optional[Path] = None,
-                 tz: Any = None) -> None:
+                 tz: Any = None, learn_path: Optional[Path] = None, learning: bool = True) -> None:
         self.cfg = cfg
         self.params = resolve_params(cfg)
         self.tz = tz                      # None = Ortszeit des Rechners (wie das Tagesverlust-Limit)
@@ -507,6 +517,18 @@ class TradeGovernor:
         self.last_risk_reason = ""
         self.last_risk_base: Optional[float] = None    # Sitzungs-Einsatz, mit dem last_risk_pct gerechnet wurde
         self._news_seen: Any = None                   # letzte News-Bewertung (für den Methoden-Status)
+        self.learn_done: List[Dict[str, Any]] = []    # zuletzt abgeschlossene Erfahrungen (für Logs)
+        self._learn_err_logged = False
+        self.learner: Any = None
+        if learning:
+            try:
+                from learner import Learner
+                self.learner = Learner(learn_path,
+                                       enabled=lambda: bool(getattr(self.cfg, "learning_enabled", True)),
+                                       adjust_sltp=lambda: bool(getattr(self.cfg, "learning_sltp", True)))
+            except Exception as exc:  # pragma: no cover - Lernen ist optional
+                self.learner = None
+                self._learn_error("Lernmodul nicht verfügbar", exc)
         self._load_state()
 
     # --- Zeit-Helfer ----------------------------------------------------------------
@@ -558,7 +580,86 @@ class TradeGovernor:
         if done:
             self.shadow_done.extend(done)
             del self.shadow_done[:-20]
+        if self.learner is not None:
+            try:
+                fin = self.learner.on_tick(now, bid, ask, continuous=continuous)
+                if fin:
+                    self.learn_done.extend(fin)
+                    del self.learn_done[:-20]
+            except Exception as exc:  # pragma: no cover - Lernen darf den Handel nie stören
+                self._learn_error("Lernen (Tick) fehlgeschlagen", exc)
         return done
+
+    # --- Lernen (v5) -------------------------------------------------------------------
+    def _learn_error(self, text: str, exc: Exception) -> None:
+        if not self._learn_err_logged:
+            self._learn_err_logged = True
+            import logging
+            logging.getLogger("guard").warning("%s: %r", text, exc)
+
+    def learning_on(self) -> bool:
+        return self.learner is not None and bool(getattr(self.cfg, "learning_enabled", True))
+
+    def _learn_signal(self, c: "_Candidate", f: Any, news: Any, now: float) -> None:
+        """Einmal je bestätigtem Kandidaten: Kontext + Empfehlung berechnen und die Erfahrung anlegen."""
+        if self.learner is None or c.learned:
+            return
+        c.learned = True
+        plan = c.plan
+        try:
+            lvl = str(getattr(news, "level", "NORMAL") or "NORMAL").upper() if news is not None else "NORMAL"
+            ctx = self.learner.context_of(plan, f, self.trend.states(), lvl, c.session, now)
+            c.advice = self.learner.advise(c.model, c.side, ctx)
+            if f is not None:
+                entry = f.ask if c.side == "BUY" else f.bid
+                self.learner.on_signal(c.model, c.side, entry, plan.sl_dist, plan.tp_dist, plan.sl_dist,
+                                       plan.tp_dist, ctx, now, c.timeout_sec, applied=c.advice)
+        except Exception as exc:  # pragma: no cover
+            c.advice = None
+            self._learn_error("Lernen (Signal) fehlgeschlagen", exc)
+
+    def _apply_learning(self, c: "_Candidate", plan: Any, weighted: float, need: float) -> Tuple[Any, Optional[Decision]]:
+        """Gelerntes auf den LIVE-Plan anwenden. Rückgabe (Plan, Ablehnung oder None)."""
+        adv = c.advice
+        if adv is None or not self.learning_on():
+            return plan, None
+        veto = str(getattr(adv, "veto", "") or "")
+        if veto:
+            return plan, Decision(False, f"Signal {c.side} {c.model} nicht live: {veto}", key="Gelernt: gesperrt",
+                                  min_score=need)
+        try:
+            adj = float(getattr(adv, "score_adj", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            adj = 0.0
+        adj = max(-0.08, min(0.06, adj)) if math.isfinite(adj) else 0.0
+        notes = [str(n) for n in (getattr(adv, "notes", None) or []) if n][:4]
+        if adj < 0 and weighted + adj < need - 1e-9:
+            a, b = _de_pair(weighted + adj, need)
+            return plan, Decision(False, f"Signal {c.side} {c.model} nicht live: gelernt – in dieser Lage schwächer "
+                                         f"({a} < {b})", key="Gelernt: zu schwach", min_score=need)
+        try:
+            slf = float(getattr(adv, "sl_factor", 1.0) or 1.0)
+            tpf = float(getattr(adv, "tp_factor", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            slf = tpf = 1.0
+        if not (math.isfinite(slf) and math.isfinite(tpf)):
+            slf = tpf = 1.0
+        slf, tpf = max(0.75, min(1.5, slf)), max(0.75, min(2.0, tpf))
+        details = dict(getattr(plan, "details", {}) or {})
+        details["learn_adj"] = round(adj, 3)
+        if (abs(slf - 1.0) > 1e-9 or abs(tpf - 1.0) > 1e-9) and plan.sl_dist > 0:
+            sl, tp = plan.sl_dist * slf, plan.tp_dist * tpf
+            if tp / sl >= self.params.min_rr - 1e-9:
+                details.update(base_sl=plan.sl_dist, base_tp=plan.tp_dist, sl_factor=slf, tp_factor=tpf)
+                plan = replace(plan, sl_dist=sl, tp_dist=tp, details=details)
+            else:
+                notes = [n for n in notes if "Stop" not in n and "Ziel" not in n]
+                notes.append("SL/TP-Anpassung übersprungen (CRV zu klein)")
+                plan = replace(plan, details=details)
+        else:
+            plan = replace(plan, details=details)
+        plan.details["learned"] = notes
+        return plan, None
 
     def has_candidate(self) -> bool:
         return self._cand is not None
@@ -777,6 +878,7 @@ class TradeGovernor:
             if self.shadow.open_trade(c.model, c.side, entry, plan.sl_dist, plan.tp_dist, now, c.timeout_sec,
                                       c.session) and setup:
                 self.mark_used(setup, now)
+        self._learn_signal(c, f, news, now)
 
         weighted = float(details.get("weighted", plan.score))
         op = self._operational(now, news, c.side, weighted, base_min, model=c.model)
@@ -803,11 +905,18 @@ class TradeGovernor:
         except (TypeError, ValueError):
             factor = 1.0
         need = base_min + (NEWS_SCORE_BONUS if mult < 1.0 else 0.0)
+        plan, learned_block = self._apply_learning(c, plan, weighted, need)
+        if learned_block is not None:
+            self._set_last(learned_block.reason, now)
+            return learned_block
         notes = []
         if mult < 1.0:
             notes.append("halbes Risiko wegen News")
         if factor < 1.0:
             notes.append(f"Methode × {_de_num(factor, 1)}")
+        learned = (getattr(plan, "details", {}) or {}).get("learned") or []
+        if learned:
+            notes.append("gelernt: " + ", ".join(learned[:2]))
         d = Decision(True, f"Signal {c.side} {c.model} freigegeben (Score {_de_num(weighted)}, "
                            f"CRV {_de_num(plan.tp_dist / plan.sl_dist if plan.sl_dist else 0, 1)}"
                            f"{', ' + ', '.join(notes) if notes else ''})",
@@ -1017,6 +1126,7 @@ class TradeGovernor:
             "cooldown_after_loss_min": p.cooldown_after_loss_min, "loss_pause_min": p.loss_pause_min,
             "shadow_quality": p.shadow_quality, "shadow_min_samples": p.shadow_min_samples,
             "quality": self.quality(), "methods": self.methods(now=now), "pending": pending,
+            "learning_on": self.learning_on(),
             "last_decision": self.last_decision,
         }
 

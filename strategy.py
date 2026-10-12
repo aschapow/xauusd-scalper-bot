@@ -224,7 +224,7 @@ class EngineState:
 # =============================================================================
 class ScalpingEngine:
     def __init__(self, cfg: Any, bridge: MT5Bridge, shadow_path: Optional[Path] = None,
-                 guard_state_path: Optional[Path] = None) -> None:
+                 guard_state_path: Optional[Path] = None, learn_path: Optional[Path] = None) -> None:
         """shadow_path / guard_state_path: Dateien für Schatten-Ergebnisse und Governor-Zustand
         (Standard logs/shadow.jsonl + logs/guard_state.json, im Simulator *_sim.*)."""
         self.cfg = cfg
@@ -235,7 +235,9 @@ class ScalpingEngine:
             shadow_path = LOGS_DIR / ("shadow_sim.jsonl" if sim else "shadow.jsonl")
         if guard_state_path is None:
             guard_state_path = LOGS_DIR / ("guard_state_sim.json" if sim else "guard_state.json")
-        self.governor = TradeGovernor(cfg, data_path=shadow_path, state_path=guard_state_path)
+        if learn_path is None:
+            learn_path = LOGS_DIR / ("learner_sim.json" if sim else "learner.json")
+        self.governor = TradeGovernor(cfg, data_path=shadow_path, state_path=guard_state_path, learn_path=learn_path)
         # News: Callable(now_unix) -> NewsAssessment | None (None = keine News-Bewertung)
         self.news_provider: Optional[Callable[[float], Any]] = None
         self._news_t = 0.0
@@ -514,6 +516,12 @@ class ScalpingEngine:
 
     async def shutdown(self) -> None:
         self._stop.set()
+        learner = getattr(self.governor, "learner", None)
+        if learner is not None:
+            try:
+                learner.save()
+            except Exception as exc:  # pragma: no cover
+                log.debug("Lern-Daten nicht gespeichert: %r", exc)
         for t in self._tasks:
             t.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -912,6 +920,7 @@ class ScalpingEngine:
                 "confluence": [str(m) for m in (d.get("confluence") or [])][:4],
                 "opposed": [str(m) for m in (d.get("opposed") or [])][:3],
                 "risk_pct": d.get("risk_pct"), "rr": round(plan.tp_dist / plan.sl_dist, 2) if plan.sl_dist else None,
+                "learned": [str(n) for n in (d.get("learned") or [])][:4],
             }
             self._emit("open", ticket=outcome.ticket, side=side, model=plan.model, volume=outcome.volume,
                        price=outcome.price, sl=outcome.sl, tp=outcome.tp, score=plan.score, latency_ms=total_ms,

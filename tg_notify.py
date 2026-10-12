@@ -132,13 +132,15 @@ class TelegramNotifier:
     def __init__(self, get_app: Callable[[], Dict[str, Any]], trades: Callable[[], List[Dict[str, Any]]],
                  account: Callable[[], Optional[Dict[str, Any]]], running: Callable[[], bool],
                  is_sim: Callable[[], bool], save_chat: Optional[Callable[[str], Any]] = None,
-                 state_path: Optional[Path] = None) -> None:
+                 state_path: Optional[Path] = None,
+                 learning: Optional[Callable[[], List[str]]] = None) -> None:
         self._get_app = get_app
         self._trades = trades
         self._account = account
         self._running = running
         self._is_sim = is_sim
         self._save_chat = save_chat
+        self._learning = learning
         self.state_path = state_path
         self._queue: Deque[Tuple[str, str]] = deque(maxlen=QUEUE_MAX)   # (Schlüssel, Text)
         self._wake: Optional[asyncio.Event] = None
@@ -366,6 +368,12 @@ class TelegramNotifier:
         self._sent[k] = time.time()
         self._push("alert", self._sim_tag() + "⚠️ " + html.escape(text))
 
+    def ai_report(self, text: str) -> None:
+        """Tägliche KI-Analyse (Claude) weiterleiten – gehört zum Tagesbericht."""
+        if not self.enabled() or not self._flag("telegram_daily") or not text:
+            return
+        self._push("ai", self._sim_tag() + "🤖 <b>KI-Analyse</b>\n" + html.escape(str(text)[:3500]))
+
     def _sim_tag(self) -> str:
         return "🧪 <i>Simulation</i>\n" if self._safe(self._is_sim, False) else ""
 
@@ -439,6 +447,9 @@ class TelegramNotifier:
         if zones:
             lines.append(html.escape(" · ".join(zones)))
         lines += self._detail_lines(st, cur)
+        learned = self._safe(self._learning, []) if self._learning is not None else []
+        if learned:
+            lines.append("🧠 Gelernt: " + html.escape(" · ".join(str(x) for x in learned[:3])))
         if bal is not None and not late:
             lines.append(f"Konto: {html.escape(money(bal, (acc or {}).get('currency') or cur, sign=False))}")
         self._push("day", self._sim_tag() + "\n".join(lines))

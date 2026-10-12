@@ -200,6 +200,8 @@ class Config:
     method_level: bool = True
     method_inside_bar: bool = True
     method_divergence: bool = True
+    learning_enabled: bool = True
+    learning_sltp: bool = True
     news_trading: bool = True            # News-Methoden im Fenster nach einer Veröffentlichung
 
     def resolve_distances(self, point: float) -> tuple[float, float]:
@@ -234,7 +236,7 @@ ENV_KEYS = (
     "AUTO_RISK", "AUTO_RISK_MAX_PCT", "METHOD_BREAKOUT", "METHOD_REVERSION", "METHOD_PULLBACK", "METHOD_RANGE",
     "METHOD_NEWS_MOMENTUM", "METHOD_NEWS_FADE", "NEWS_TRADING", "METHOD_SWEEP", "METHOD_SQUEEZE",
     "METHOD_TREND_DIP", "METHOD_SESSION_MEAN", "METHOD_NY_OPEN", "METHOD_LEVEL", "METHOD_INSIDE_BAR",
-    "METHOD_DIVERGENCE",
+    "METHOD_DIVERGENCE", "LEARNING_ENABLED", "LEARNING_SLTP",
 )
 
 
@@ -360,6 +362,8 @@ def load_config() -> Config:
         method_level=_bool("METHOD_LEVEL", True),
         method_inside_bar=_bool("METHOD_INSIDE_BAR", True),
         method_divergence=_bool("METHOD_DIVERGENCE", True),
+        learning_enabled=_bool("LEARNING_ENABLED", True),
+        learning_sltp=_bool("LEARNING_SLTP", True),
         news_trading=_bool("NEWS_TRADING", True),
     )
     _validate(cfg)
