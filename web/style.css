@@ -813,6 +813,7 @@ select.inp { padding-right: 28px; }
 @media (max-width: 1365px) {
   #grid { grid-template-columns: 316px minmax(0, 1fr) 344px; }
   .c-opt2 { display: none; }
+  .l-foot .btn .ic { display: none; }
 }
 @media (max-width: 1279px) {
   #grid { grid-template-columns: 296px minmax(0, 1fr) 318px; gap: 10px; padding: 10px 12px 12px; }
@@ -917,3 +918,48 @@ select.inp { padding-right: 28px; }
 .type-ok .inp { width: 140px; font-weight: 600; }
 .modal-actions .btn.danger:disabled { background: var(--card-3); border-color: var(--line-2); color: var(--fg-3); opacity: 1; }
 .n-events li.n-empty, .n-heads li.n-empty { display: block; grid-template-columns: none; color: var(--fg-2); }
+
+/* ───────────────────────── Lernen ───────────────────────── */
+#l-meta.stale { color: var(--fg-3); }
+.l-status { color: var(--fg-2); font-size: 12.5px; line-height: 1.4; margin-top: -3px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.l-status.err { margin-top: -2px; padding: 7px 11px 8px; border-radius: 9px; background: var(--warn-soft); color: var(--warn-ink); border: 1px solid var(--warn-line); }
+.l-status.on { color: var(--fg); }
+.l-list { list-style: none; margin: 9px 0 0; padding: 0; border-top: 1px solid var(--line); }
+.l-list.off .l-row { opacity: .5; }
+.l-row { display: flex; align-items: flex-start; gap: 9px; padding: 7px 0; font-size: 12.5px; line-height: 1.4; min-width: 0; }
+.l-row + .l-row, .l-list .l-more { border-top: 1px solid var(--line); }
+.l-dot { flex: none; width: 7px; height: 7px; margin-top: 6px; border-radius: 50%; background: var(--fg-3); }
+.l-txt { flex: 1 1 auto; min-width: 0; color: var(--fg); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.l-txt b { font-weight: 600; }
+.l-sfx { color: var(--fg-3); }
+.l-row.k-veto .l-dot { background: var(--down); }
+.l-row.k-veto .l-what { color: var(--down-ink); }
+.l-row.k-half .l-dot, .l-row.k-model .l-dot { background: var(--warn); }
+.l-row.k-half .l-what, .l-row.k-model .l-what { color: var(--warn-ink); }
+.l-row.k-sltp .l-dot { background: var(--fg-2); }
+.l-row.k-probe .l-dot { width: 6px; height: 6px; background: transparent; border: 1.5px solid var(--fg-2); }
+.l-row.k-probe .l-what { color: var(--fg-2); }
+.l-row.k-info .l-dot, .l-row.k-bonus .l-dot { background: var(--up); }
+.l-row.k-info .l-what, .l-row.k-bonus .l-what { color: var(--up-ink); }
+.l-list .l-empty { padding: 8px 0 1px; font-size: 12px; line-height: 1.45; color: var(--fg-2); }
+.l-list .l-more { padding: 3px 0 0; }
+.l-list .l-more .link-btn { padding: 3px 6px; margin-left: -6px; font-size: 11.5px; }
+.l-ai-err { margin-top: 8px; font-size: 11.5px; line-height: 1.4; color: var(--down-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.l-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 2px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); min-width: 0; }
+.l-foot .btn.sm { height: 28px; padding: 0 9px; gap: 5px; margin-right: 2px; }
+.l-foot .btn .ic { width: 13px; height: 13px; }
+.l-foot .btn.busy { cursor: progress; font-variant-numeric: tabular-nums; }
+.l-foot .btn.busy:disabled { opacity: .75; }
+.l-foot .link-btn { white-space: nowrap; font-size: 11.5px; padding: 4px; }
+.l-foot .link-btn:disabled { opacity: .4; cursor: default; background: transparent; }
+.l-foot .link-btn.new { color: var(--fg); }
+.l-foot .link-btn.new::after { content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 5px; border-radius: 50%; background: var(--up); vertical-align: 1px; }
+.l-foot .l-reset { margin-left: auto; }
+.l-foot .l-reset:hover:not(:disabled) { color: var(--down-ink); }
+
+/* KI-Analyse (Dialog) */
+.modal.ai-modal { width: min(620px, 100%); }
+.ai-meta { color: var(--fg-2); font-size: 12px; margin-bottom: 10px; }
+.ai-text { white-space: pre-wrap; word-break: break-word; font-size: 13.5px; line-height: 1.55; color: var(--fg); }
+.ai-modal .callout { margin: 14px 0 0; }
+.ai-cost { margin-top: 8px; color: var(--fg-3); font-size: 11.5px; }

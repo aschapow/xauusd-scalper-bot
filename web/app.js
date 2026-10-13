@@ -260,7 +260,9 @@
   var HIDDEN_FIELDS = ['crt_effects'];
   /* Kurzbeschreibung unter der Gruppen-Überschrift in den Einstellungen */
   var GROUP_SUB = {
-    'Methoden': 'Welche Handelsmethoden der Bot verwenden darf. Jede Methode handelt erst live, wenn sie sich im Schattenhandel (ohne Geld) bewährt hat – welche gerade aktiv ist, zeigt das Feld „Methoden“ im Dashboard.'
+    'Methoden': 'Welche Handelsmethoden der Bot verwenden darf. Jede Methode handelt erst live, wenn sie sich im Schattenhandel (ohne Geld) bewährt hat – welche gerade aktiv ist, zeigt das Feld „Methoden“ im Dashboard.',
+    'Lernen': 'Der Bot wertet jedes Signal im Hintergrund aus. Gelerntes macht ihn nur wählerischer – er erhöht dadurch nie den Einsatz. Was er gelernt hat, zeigt die Karte „Lernen“ im Dashboard.',
+    'KI-Analyse': 'Optional: Claude (KI von Anthropic) liest deine Trade-Statistik und schreibt dir Hinweise auf Deutsch. Die KI ändert nichts am Bot. Kostenpflichtig über deinen eigenen Schlüssel, je Analyse meist wenige Cent.'
   };
   /* Prozent-Einstellungen, bei denen ab einem Wert ein Warnhinweis erscheint (Schema kann warn_above selbst setzen) */
   var WARN_ABOVE = { RISK_PER_TRADE_PCT: 10, AUTO_RISK_MAX_PCT: 10 };
@@ -1496,6 +1498,7 @@
     renderAccount();
     renderControls();
     renderGuard();
+    try { renderLearn(); } catch (err) { /* Anzeige darf nie stören */ }
     renderPositions();
     renderJournal();
     renderNews();
@@ -2035,6 +2038,304 @@
     setHTML(dec, rows.join(''));
   }
 
+  /* ───── Lernen (v5) ─────
+     Quelle: snapshot.learning (learner.snapshot(); null = Lernmodul fehlt bzw. noch nie gestartet → zuletzt
+     bekannter Stand) und snapshot.ai (AICoach.status() + "last" = letzter Bericht). */
+  var LEARN_KINDS = { veto: 1, half: 1, model: 1, sltp: 1, probe: 1, info: 1, bonus: 1 };
+  var LEARN = { last: null, all: false };
+  var AI = { busy: false, waiting: false, since: 0, sawRunning: false, prevLastAt: null, prevRepAt: null, timer: null, seen: null };
+  /* Zeitpunkt des zuletzt gelesenen KI-Berichts (nur dieses Fenster/Browser) → „Letzte Analyse“ als neu markieren */
+  try { AI.seen = toNum(localStorage.getItem('gs-ai-seen')); } catch (e) { AI.seen = null; }
+  function markAiSeen(at) {
+    at = toNum(at);
+    if (at === null || (AI.seen !== null && at <= AI.seen)) return;
+    AI.seen = at;
+    try { localStorage.setItem('gs-ai-seen', String(at)); } catch (e) { /* egal */ }
+  }
+
+  function learning() {
+    var l = objOrNull(snap().learning);
+    if (l) LEARN.last = l;
+    return l || LEARN.last;
+  }
+  function aiInfo() { return objOrNull(snap().ai); }
+  /* „heute 14:30“ / „gestern 09:12“ / „Mo 12.10. 14:30“ */
+  function fmtStamp(d) {
+    if (!d) return '';
+    var t = pad2(d.getHours()) + ':' + pad2(d.getMinutes()), now = new Date();
+    if (d.toDateString() === now.toDateString()) return 'heute ' + t;
+    if (d.toDateString() === new Date(now.getTime() - 86400000).toDateString()) return 'gestern ' + t;
+    return WD[d.getDay()] + ' ' + pad2(d.getDate()) + '.' + pad2(d.getMonth() + 1) + '. ' + t;
+  }
+  function facPct(f) { var v = Math.round((f - 1) * 100); return (v >= 0 ? '+' : '−') + Math.abs(v) + ' %'; }
+  /* wie learner.variant_text: „Stop und Ziel +25 %“, „Stop +25 %, Ziel +50 %“, „Ziel doppelt so weit“ */
+  function variantText(sf, tf) {
+    if (Math.abs(sf - 1) < 1e-6 && Math.abs(tf - 1) < 1e-6) return 'Standard-Stop und -Ziel';
+    if (Math.abs(sf - tf) < 1e-6) return 'Stop und Ziel ' + facPct(sf);
+    var p = [];
+    if (Math.abs(sf - 1) > 1e-6) p.push('Stop ' + facPct(sf));
+    if (Math.abs(tf - 1) > 1e-6) p.push(Math.abs(tf - 2) < 1e-6 ? 'Ziel doppelt so weit' : 'Ziel ' + facPct(tf));
+    return p.join(', ');
+  }
+  /* Notizen am Trade („Stop und Ziel +25 % (gelernt)“) ohne doppeltes „gelernt“ */
+  function learnedNotes(v) {
+    return arr(v).map(function (x) { return str(x).replace(/\s*\(gelernt\)\s*$/i, '').trim(); }).filter(Boolean).slice(0, 4);
+  }
+  /* Gelerntes je Methode (Tooltip der Methoden-Liste) */
+  function learnedFor(model) {
+    var l = learning();
+    if (!l) return '';
+    var pm = obj(l.per_model), k = mKey(model), e = null;
+    Object.keys(pm).forEach(function (name) { if (!e && mKey(name) === k) e = objOrNull(pm[name]); });
+    if (!e) return '';
+    var parts = [];
+    arr(e.vetoes).forEach(function (t) { if (str(t)) parts.push(str(t) + ' gesperrt'); });
+    arr(e.half).forEach(function (t) { if (str(t)) parts.push('halber Einsatz ' + str(t)); });
+    if (str(e.model_note)) parts.push(str(e.model_note) + ' – halber Einsatz');
+    var sf = toNum(e.sl_factor), tf = toNum(e.tp_factor);
+    if (sf !== null && tf !== null && (Math.abs(sf - 1) > 1e-6 || Math.abs(tf - 1) > 1e-6)) parts.push(variantText(sf, tf));
+    var pr = objOrNull(e.probe);
+    if (pr && str(pr.text)) parts.push(str(pr.text) + (isNum(pr.k) && isNum(pr.need) ? ' (' + pr.k + '/' + pr.need + ')' : ''));
+    arr(e.bonus).forEach(function (t) { if (str(t)) parts.push('läuft besser ' + str(t) + ' (nur Info)'); });
+    var lines = [];
+    if (parts.length) lines.push('Gelernt: ' + parts.join(', ') + (l.enabled === false ? ' (Lernen ist aus – wird nicht angewendet)' : ''));
+    var n = toNum(e.n), ex = toNum(e.exp_r);
+    if (n) lines.push('Erfahrungen: ' + fmt(n, 0) + (ex !== null ? ' · Ø ' + fmtSigned(ex, 2) + ' R (wie live verwaltet)' : ''));
+    return lines.join('\n');
+  }
+  function adjKind(a) { var k = str(a.kind).toLowerCase(); return LEARN_KINDS[k] ? k : 'other'; }
+  function adjTip(a, k) {
+    var lines = [(a.model ? a.model + ': ' : '') + str(a.text)];
+    var what = {
+      veto: 'Gesperrt: Der Bot lässt solche Signale aus.',
+      half: 'Halber Einsatz in dieser Lage.',
+      model: 'Halber Einsatz für die ganze Methode – sie wird nie ganz gesperrt.',
+      sltp: 'Stop weiter, Lot kleiner – Risiko in € gleich.',
+      probe: 'Wird gerade ohne Geld erprobt – gilt noch nicht.',
+      info: 'Nur zur Info – ändert nichts am Handel.',
+      bonus: 'Nur zur Info – ändert nichts am Handel.'
+    }[k];
+    if (what) lines.push(what);
+    var mr = toNum(a.mean_r), txt = str(a.text);
+    if (mr !== null && /Ø/.test(txt)) {
+      var pc = fmt(Math.abs(mr) * 100, 0) + ' % des Einsatzes';
+      lines.push(k === 'sltp' ? 'Ø ' + fmtSigned(mr, 2) + ' R heißt: im Schnitt ' + pc + ' je Trade ' + (mr >= 0 ? 'besser' : 'schlechter') + ' als mit Standard-Stop und -Ziel.'
+        : 'Ø ' + fmtSigned(mr, 2) + ' R heißt: ' + (mr < 0 ? 'verliert' : 'gewinnt') + ' im Schnitt ' + pc + ' je Trade.');
+    }
+    var ir = toNum(a.impact_r), nb = toNum(a.n_blocked);
+    if (nb !== null && nb > 0 && ir !== null) {
+      var sig = fmt(nb, 0) + ' Signal' + (nb === 1 ? '' : 'e');
+      if (k === 'veto') lines.push('Seit der Sperre ' + sig + ' ausgelassen – ' + (ir < 0 ? 'hätten zusammen ' + fmtSigned(ir, 1) + ' R gekostet.'
+        : ir > 0 ? 'dadurch ' + fmtSigned(ir, 1) + ' R verpasst.' : 'unterm Strich ±0 R.'));
+      else if (k === 'half' || k === 'model') lines.push('Seither ' + sig + ' mit halbem Einsatz – mit vollem Einsatz wären es zusammen ' + fmtSigned(ir, 1) + ' R gewesen.');
+    }
+    var conf = str(a.confidence).toLowerCase();
+    if (conf === 'vorläufig') lines.push('Vorläufig: noch wenige Daten – kann sich wieder ändern.');
+    else if (conf === 'deutlich') lines.push('Deutlich: über viele Signale bestätigt.');
+    var since = parseTime(a.since);
+    if (since) lines.push('Gilt seit ' + fmtStamp(since) + '.');
+    return lines.join('\n');
+  }
+  function adjRowHTML(a) {
+    a = obj(a);
+    var k = adjKind(a), txt = str(a.text).trim();
+    if (!txt) return '';
+    if (k === 'probe' && !/testet/i.test(txt)) txt += ' (testet)';
+    if ((k === 'info' || k === 'bonus') && !/nur info/i.test(txt)) txt += ' (nur Info)';
+    var tail = str(a.confidence).toLowerCase() === 'vorläufig' && k !== 'probe' ? ' · vorläufig' : '';
+    return '<li class="l-row k-' + k + '" title="' + esc(adjTip(a, k)) + '"><i class="l-dot"></i><span class="l-txt">' +
+      (a.model ? '<b>' + esc(a.model) + '</b> ' : '') + '<span class="l-what">' + esc(txt) + '</span>' +
+      (tail ? '<span class="l-sfx">' + esc(tail) + '</span>' : '') + '</span></li>';
+  }
+
+  function renderLearn() {
+    var raw = objOrNull(snap().learning), l = learning(), ai = aiInfo();
+    aiWatch(ai);
+    /* Kopf: Anzahl Erfahrungen */
+    var n = l ? toNum(l.experiences) : null, open = l ? toNum(l.open) : null;
+    var stale = !!l && (!raw || l.running === false);
+    var meta = $('l-meta');
+    setText(meta, l && n !== null ? fmt(n, 0) + ' Erfahrung' + (n === 1 ? '' : 'en') + (l.sim ? ' (Simulation)' : '') : '—');
+    toggle(meta, 'stale', stale);
+    meta.title = l && n !== null ? fmt(n, 0) + ' abgeschlossene Erfahrungen – Signale, die der Bot ohne Geld bis zum Ende verfolgt hat' +
+      (open ? ' (' + fmt(open, 0) + ' laufen noch)' : '') + '.' + (l.sim ? '\nGilt für den Simulator – das echte Konto lernt getrennt.' : '') +
+      (stale ? '\nStand vom letzten Lauf (Bot gestoppt).' : '') : '';
+    /* Statuszeile: Treffer-Modell bzw. Fehler / aus */
+    var stEl = $('l-status'), stTxt, stCls = 'l-status', stTip = '';
+    if (!l) stTxt = S.connected ? 'Startet mit dem Bot.' : 'Keine Verbindung zum Bot.';
+    else if (str(l.learning_error)) { stTxt = str(l.learning_error); stCls += ' err'; }
+    else if (l.enabled === false) stTxt = 'Lernen ist aus – der Bot sammelt weiter Erfahrung, wendet aber nichts an (Einstellungen → Lernen).';
+    else {
+      var pm = obj(l.p_model);
+      stTxt = str(pm.text) || 'Treffer-Modell: lernt noch';
+      if (pm.active === true) stCls += ' on';
+      stTip = 'Das Treffer-Modell schätzt aus vielen Merkmalen, wie wahrscheinlich ein Signal gewinnt. Es wird erst aktiv, wenn es ' +
+        'nachweislich besser schätzt als der einfache Durchschnitt – und macht den Bot dann nur wählerischer, nie mutiger.';
+    }
+    setText(stEl, stTxt);
+    setCls(stEl, stCls);
+    stEl.title = stTip ? stTxt + '\n' + stTip : stTxt;
+    /* Gelernte Anpassungen (wichtigste zuerst, 4 sichtbar) */
+    var adj = l ? arr(l.adjustments).filter(function (a) { return a && str(a.text).trim(); }).slice(0, 8) : [];
+    var list = $('l-list'), html = '';
+    if (l) {
+      if (!adj.length) {
+        html = '<li class="l-empty">' + (n ? 'Bisher nichts eindeutig – der Bot handelt wie eingestellt und sammelt weiter.'
+          : 'Sammelt Erfahrungen – nach den ersten Signalen steht hier, was der Bot gelernt hat.') + '</li>';
+      } else {
+        if (adj.length <= 4) LEARN.all = false;
+        html = (LEARN.all ? adj : adj.slice(0, 4)).map(adjRowHTML).join('');
+        if (adj.length > 4) html += '<li class="l-more"><button type="button" class="link-btn" data-l-more="1">' +
+          (LEARN.all ? 'Weniger anzeigen' : '+ ' + (adj.length - 4) + ' weitere') + '</button></li>';
+      }
+    }
+    setHTML(list, html);
+    show(list, !!l);
+    setCls(list, 'l-list' + (l && l.enabled === false ? ' off' : ''));
+    /* KI-Analyse */
+    var aiOn = !!(ai && ai.enabled), busy = AI.busy || !!(ai && ai.running);
+    var btn = $('l-ai');
+    show(btn, aiOn || AI.busy);
+    btn.disabled = busy || !S.connected;
+    toggle(btn, 'busy', busy);
+    var secs = AI.busy ? Math.floor((Date.now() - AI.since) / 1000) : 0;
+    setText('l-ai-lbl', busy ? 'Analysiere …' + (secs >= 1 ? ' ' + secs + ' s' : '') : 'KI-Analyse');
+    var wait = ai ? toNum(ai.next_manual_in) : null;
+    btn.title = busy ? 'Die KI wertet gerade Trades und Gelerntes aus – das dauert meist unter einer Minute.'
+      : 'Claude (KI) wertet deine Trades und das Gelernte aus und schreibt dir auf Deutsch, was gut und schlecht lief – nur Vorschläge, ändert nichts am Bot.' +
+        (wait !== null && wait > 0 ? '\nNächste Analyse in ' + minutesText(Math.ceil(wait / 60)) + ' möglich.' : '') +
+        (ai && ai.cost_hint ? '\n' + ai.cost_hint : '');
+    var rep = ai ? objOrNull(ai.last) : null, hasRep = !!(rep && str(rep.text).trim());
+    var lastBtn = $('l-ai-last');
+    show(lastBtn, hasRep && !busy);   /* während der Analyse Platz für „Analysiere … 12 s“ */
+    var repAt = hasRep ? toNum(rep.at) : null, isNew = repAt !== null && (AI.seen === null || repAt > AI.seen);
+    toggle(lastBtn, 'new', isNew);
+    lastBtn.title = hasRep ? (isNew ? 'Neue KI-Analyse lesen (' : 'Letzte KI-Analyse lesen (') + (fmtStamp(parseTime(rep.at)) || 'ohne Datum') + ')' : '';
+    var errTxt = aiOn && !busy && ai && str(ai.error) ? 'KI-Analyse' + (parseTime(ai.last_at) ? ' (' + fmtStamp(parseTime(ai.last_at)) + ')' : '') +
+      ': ' + str(ai.error) : '';
+    var errEl = $('l-ai-err');
+    setText(errEl, errTxt);
+    errEl.title = errTxt;
+    show(errEl, !!errTxt);
+    /* Zurücksetzen – nur, wenn es etwas zu vergessen gibt */
+    var rs = $('l-reset');
+    var canReset = !!l && ((n !== null && n > 0) || adj.length > 0 || !!str(l.learning_error));
+    show(rs, canReset);
+    rs.disabled = !S.connected || !!S.busy.learnReset;
+    show('l-foot', !btn.hidden || !lastBtn.hidden || canReset);
+  }
+
+  /* KI-Analyse starten. Alter Server: Antwort enthält den Bericht. Neuer Server: Antwort {ok, state: "läuft"} sofort,
+     Ergebnis kommt über snapshot.ai (aiWatch). */
+  async function runAi() {
+    var ai = aiInfo();
+    if (AI.busy || (ai && ai.running)) return;
+    AI.busy = true;
+    AI.waiting = false;
+    AI.sawRunning = false;
+    AI.since = Date.now();
+    AI.prevLastAt = ai ? toNum(ai.last_at) : null;
+    AI.prevRepAt = ai && ai.last ? toNum(ai.last.at) : null;
+    renderLearn();
+    var r;
+    try {
+      r = await post('/api/ai/analyze', {});
+    } catch (e) {
+      aiDone();
+      toast('KI-Analyse', e.message, 'down', 9000);
+      Sound.play('error');
+      return;
+    }
+    var rep = r ? objOrNull(r.report) : null;
+    if (rep && str(rep.text).trim()) { aiDone(); openAiReport(rep); return; }
+    AI.waiting = true;
+    clearTimeout(AI.timer);
+    AI.timer = setTimeout(function () {
+      if (!AI.waiting) return;
+      aiDone();
+      toast('KI-Analyse', 'Nach 6 Minuten noch keine Antwort – bitte später erneut versuchen.', 'warn', 9000);
+    }, 360000);
+    renderLearn();
+  }
+  function aiDone() {
+    AI.busy = false;
+    AI.waiting = false;
+    clearTimeout(AI.timer);
+    renderLearn();
+  }
+  function aiWatch(ai) {
+    if (!AI.waiting || !ai) return;
+    if (ai.running) { AI.sawRunning = true; return; }
+    var lastAt = toNum(ai.last_at), rep = objOrNull(ai.last), repAt = rep ? toNum(rep.at) : null;
+    var changed = lastAt !== null && lastAt !== AI.prevLastAt;
+    if (!changed && !AI.sawRunning && Date.now() - AI.since < 8000) return;   /* noch nicht angelaufen */
+    AI.busy = false;
+    AI.waiting = false;
+    clearTimeout(AI.timer);
+    var newRep = !!(rep && str(rep.text).trim() && repAt !== null && repAt !== AI.prevRepAt);
+    if (newRep && !(str(ai.error) && changed && lastAt !== repAt)) setTimeout(function () { openAiReport(rep); }, 0);
+    else if (str(ai.error)) { toast('KI-Analyse', str(ai.error), 'down', 9000); Sound.play('error'); }
+    else toast('KI-Analyse', 'Kein neues Ergebnis' + (ai.state ? ' (Status: ' + ai.state + ')' : '') + '.', 'warn', 7000);
+  }
+  function openAiReport(rep) {
+    var ai = aiInfo() || {};
+    rep = objOrNull(rep) || objOrNull(ai.last);
+    if (!rep || !str(rep.text).trim()) { toast('KI-Analyse', 'Noch keine Analyse vorhanden.', 'warn', 4500); return; }
+    var old = findModal('ai');
+    if (old) old.close();
+    markAiSeen(rep.at);
+    renderLearn();
+    var meta = [fmtStamp(parseTime(rep.at)), rep.reason === 'daily' ? 'Tagesanalyse' : 'auf Knopfdruck', str(rep.model)].filter(Boolean).join(' · ');
+    var m = openModal({
+      name: 'ai', cls: 'ai-modal', title: 'KI-Analyse',
+      body: '<div class="ai-meta">' + esc(meta) + '</div><div class="ai-text">' + esc(str(rep.text).trim()) + '</div>' +
+        '<div class="callout">Nur Vorschläge – die KI ändert nichts am Bot. Vergangene Ergebnisse sind keine Garantie für die Zukunft.</div>' +
+        (ai.cost_hint ? '<div class="ai-cost">' + esc(ai.cost_hint) + '</div>' : ''),
+      actions: [{ label: 'Schließen', cls: 'primary', focus: true }]
+    });
+    /* Im Snapshot ist der Text auf 4000 Zeichen gekürzt → Volltext nachladen */
+    if (str(rep.text).length >= 3990) {
+      fetch('/api/ai/report', { headers: { 'X-Token': TOKEN }, cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (j) {
+          var full = j && objOrNull(j.report);
+          var box = m.closed ? null : m.body.querySelector('.ai-text');
+          if (box && full && str(full.text).length > str(rep.text).length) box.textContent = str(full.text).trim();
+        }).catch(function () { /* gekürzter Text bleibt */ });
+    }
+  }
+  async function resetLearning() {
+    var l = learning();
+    if (!l || S.busy.learnReset) return;
+    var n = toNum(l.experiences) || 0, na = arr(l.adjustments).length;
+    var ok = await confirmBox({
+      title: 'Gelerntes zurücksetzen', icon: 'reset', kind: 'danger', okCls: 'danger', focusCancel: true,
+      html: '<p><b>Alles Gelernte vergessen?</b></p><p class="dim">Der Bot verwirft ' +
+        (n ? fmt(n, 0) + ' Erfahrung' + (n === 1 ? '' : 'en') : 'alle Erfahrungen') +
+        (na ? ' und ' + na + ' gelernte Anpassung' + (na === 1 ? '' : 'en') + ' (Sperren, halber Einsatz, Stop/Ziel)' : '') +
+        (l.sim ? ' des Simulators' : ' dieses Kontos') + ' und lernt danach von vorn. Trades und Journal bleiben erhalten.</p>',
+      okLabel: 'Ja, zurücksetzen'
+    });
+    if (!ok) return;
+    S.busy.learnReset = true;
+    renderLearn();
+    try {
+      var r = await run('learnReset', '/api/learning/reset', {}, 'Lernen');
+      if (r) { LEARN.last = null; LEARN.all = false; }
+    } finally {
+      S.busy.learnReset = false;
+      renderLearn();
+    }
+  }
+  $('l-ai').addEventListener('click', function () { runAi(); });
+  $('l-ai-last').addEventListener('click', function () { openAiReport(null); });
+  $('l-reset').addEventListener('click', function () { resetLearning(); });
+  $('l-list').addEventListener('click', function (e) {
+    var b = e.target.closest ? e.target.closest('[data-l-more]') : null;
+    if (!b) return;
+    LEARN.all = !LEARN.all;
+    renderLearn();
+  });
+
   function renderPositions() {
     var s = snap(), d = digits(), ps = arr(s.positions).filter(Boolean), cur = curSfx();
     var html;
@@ -2355,6 +2656,9 @@
       (m.status && str(m.status) !== why ? '\nQualität: ' + m.status : '') +
       (n !== null ? '\nSchatten-Trades: ' + fmt(n, 0) + (need ? ' (nötig ' + fmt(need, 0) + ')' : '') : '') +
       (wr !== null ? '\nTrefferquote: ' + fmt(wr, 0) + ' %' : '') + (ex !== null ? '\nØ Ergebnis: ' + fmtSigned(ex, 2) + ' R (Vielfaches des Risikos)' : '');
+    var lt = '';
+    try { lt = learnedFor(m.model); } catch (err) { lt = ''; }
+    if (lt) tip += '\n' + lt;
     var exCls = ex === null ? '' : ex > 0.0001 ? ' up' : ex < -0.0001 ? ' down' : '';
     return '<div class="mt st-' + st.key + (news ? ' news' : '') + (hot ? ' hot' : '') + '" title="' + esc(tip) + '">' +
       '<i class="mt-dot" aria-label="' + esc(st.label || '') + '"></i>' +
@@ -2369,7 +2673,8 @@
     if (le && le.model) {
       var open = !!(pos && toNum(pos.ticket) !== null && toNum(pos.ticket) === toNum(le.ticket));
       return { kind: open ? 'open' : 'last', model: str(le.model), side: str(le.side), why: str(le.why), time: le.time,
-        score: toNum(le.score), conf: arr(le.confluence).map(String), opp: arr(le.opposed).map(String), rr: toNum(le.rr) };
+        score: toNum(le.score), conf: arr(le.confluence).map(String), opp: arr(le.opposed).map(String), rr: toNum(le.rr),
+        learned: learnedNotes(le.learned) };
     }
     if (pos) return { kind: 'open', model: str(pos.model), side: str(pos.side), why: '', conf: [], opp: [] };
     if (g && g.pending) return { kind: 'pending', text: str(g.pending) };
@@ -2382,6 +2687,7 @@
     var when = t.time ? fmtClock(t.time, false) : '';
     var bits = [];
     if (t.why) bits.push(t.why);
+    if (t.learned && t.learned.length) bits.push('gelernt: ' + t.learned.join(', '));
     if (t.conf && t.conf.length) bits.push('bestätigt von ' + t.conf.join(', '));
     if (t.model !== 'Manuell' && t.score !== null && t.score !== undefined) bits.push('Score ' + fmt(t.score, 2));
     if (t.rr) bits.push('CRV ' + fmt(t.rr, 1));
@@ -2431,7 +2737,8 @@
       setCls(trEl, 'm-trig' + (trig && trig.kind === 'open' ? ' is-open' : '') + (trig ? '' : ' is-empty'));
       trEl.title = trig && trig.model ? (trig.kind === 'open' ? 'Offener Trade' : 'Letzter Bot-Trade') + ': ' + trig.model +
         (trig.why ? '\nAuslöser: ' + trig.why : '') + (trig.conf && trig.conf.length ? '\nGleiche Richtung zeigten: ' + trig.conf.join(', ') : '') +
-        (trig.opp && trig.opp.length ? '\nGegen-Signal: ' + trig.opp.join(', ') : '') : '';
+        (trig.opp && trig.opp.length ? '\nGegen-Signal: ' + trig.opp.join(', ') : '') +
+        (trig.learned && trig.learned.length ? '\nGelernt (angewendet): ' + trig.learned.join(', ') : '') : '';
     }
     var nAct = rows.filter(function (m) { return methodState(m).key === 'live'; }).length;
     var hasLiveData = rows.some(function (m) { return !m.stopped; });

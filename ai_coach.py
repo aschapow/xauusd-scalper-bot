@@ -681,25 +681,42 @@ class AICoach:
 
     @staticmethod
     def _fit(payload: Dict[str, Any]) -> None:
-        """Auf ≤ 40 KB kürzen: erst die ältesten Trades, dann Details der Lern-Zusammenfassung."""
-        def size() -> int:
-            return len(_dumps(payload).encode("utf-8"))
+        """Auf ≤ 40 KB kürzen: erst die ältesten Trades, dann Details der Lern-Zusammenfassung.
+        Eine ungewöhnlich große Lern-Zusammenfassung wird vorher auf ihr eigenes Budget gestutzt, damit sie
+        nicht alle Trades verdrängt."""
+        def size(obj: Any) -> int:
+            return len(_dumps(obj).encode("utf-8"))
 
+        def per_model() -> List[Dict[str, Any]]:
+            pm = payload["lernen"].get("per_model")
+            return list(pm.values()) if isinstance(pm, dict) else []
+
+        def shorten_lists() -> None:
+            for pm in per_model():
+                for k in ("vetoes", "bonus", "half"):
+                    if isinstance(pm.get(k), list):
+                        pm[k] = [str(v)[:80] for v in pm[k][:3]]
+
+        learn_steps: List[Callable[[], Any]] = [
+            lambda: [pm.pop(k, None) for pm in per_model() for k in ("variants_top", "be_stats", "probe")],
+            shorten_lists,
+            lambda: [payload["lernen"].pop(k, None) for k in ("buckets_best", "buckets_worst")],
+            lambda: payload["lernen"].pop("per_model", None),
+            lambda: payload.update(lernen={}),
+        ]
+        if not isinstance(payload.get("lernen"), dict):
+            payload["lernen"] = {}
+        done = 0
+        while done < len(learn_steps) and size(payload["lernen"]) > MAX_PAYLOAD_BYTES * 0.6:
+            learn_steps[done]()                             # 1) Lern-Teil höchstens ~60 % des Budgets
+            done += 1
+            payload["gekürzt"] = True
         trades: List[Dict[str, Any]] = payload["trades"]
-        while trades and size() > MAX_PAYLOAD_BYTES:
+        while trades and size(payload) > MAX_PAYLOAD_BYTES:   # 2) älteste Trades zuerst
             del trades[:max(1, len(trades) // 10)]
             payload["gekürzt"] = True
-        learn = payload.get("lernen") or {}
-        steps: List[Callable[[], None]] = [
-            lambda: [pm.pop(k, None) for pm in (learn.get("per_model") or {}).values()
-                     for k in ("variants_top", "be_stats", "probe")],
-            lambda: [learn.pop(k, None) for k in ("buckets_best", "buckets_worst")],
-            lambda: learn.pop("per_model", None),
-            lambda: payload.update(lernen={}),
-            lambda: payload.update(methoden={}, zonen={}),
-        ]
-        for step in steps:
-            if size() <= MAX_PAYLOAD_BYTES:
+        for step in learn_steps[done:] + [lambda: payload.update(methoden={}, zonen={})]:   # 3) Rest
+            if size(payload) <= MAX_PAYLOAD_BYTES:
                 return
             step()
             payload["gekürzt"] = True

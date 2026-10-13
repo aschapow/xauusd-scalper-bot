@@ -519,6 +519,11 @@ class TradeGovernor:
         self._news_seen: Any = None                   # letzte News-Bewertung (für den Methoden-Status)
         self.learn_done: List[Dict[str, Any]] = []    # zuletzt abgeschlossene Erfahrungen (für Logs)
         self._learn_err_logged = False
+        self._learn_err_count = 0                     # aufeinanderfolgende Lern-Fehler (Sicherung)
+        self._learn_err_t = 0.0
+        self.learner_suspended = False
+        self.learning_error = ""
+        self.learn_extra: Dict[str, Any] = {}         # von der Engine je Tick (exec_slip, close_at, lot_steps)
         self.learner: Any = None
         if learning:
             try:
@@ -580,43 +585,91 @@ class TradeGovernor:
         if done:
             self.shadow_done.extend(done)
             del self.shadow_done[:-20]
-        if self.learner is not None:
+        if self._learner_ok():
             try:
                 fin = self.learner.on_tick(now, bid, ask, continuous=continuous)
                 if fin:
                     self.learn_done.extend(fin)
                     del self.learn_done[:-20]
+                self._learn_err_count = 0
             except Exception as exc:  # pragma: no cover - Lernen darf den Handel nie stören
                 self._learn_error("Lernen (Tick) fehlgeschlagen", exc)
         return done
 
     # --- Lernen (v5) -------------------------------------------------------------------
     def _learn_error(self, text: str, exc: Exception) -> None:
-        if not self._learn_err_logged:
+        """Lern-Fehler zählen; nach 20 Fehlern in Folge pausiert das Lernen (Handel läuft weiter)."""
+        import logging
+        import time as _time
+        self._learn_err_count += 1
+        if self._learn_err_count >= 20 and not self.learner_suspended:
+            self.learner_suspended = True
+            self.learning_error = "Lernen pausiert wegen eines internen Fehlers – Handel läuft normal weiter"
+        mono = _time.monotonic()
+        if not self._learn_err_logged or mono - self._learn_err_t > 3600.0:
             self._learn_err_logged = True
-            import logging
+            self._learn_err_t = mono
             logging.getLogger("guard").warning("%s: %r", text, exc)
 
-    def learning_on(self) -> bool:
-        return self.learner is not None and bool(getattr(self.cfg, "learning_enabled", True))
+    def _learner_ok(self) -> bool:
+        return self.learner is not None and not self.learner_suspended
 
-    def _learn_signal(self, c: "_Candidate", f: Any, news: Any, now: float) -> None:
-        """Einmal je bestätigtem Kandidaten: Kontext + Empfehlung berechnen und die Erfahrung anlegen."""
-        if self.learner is None or c.learned:
+    def learning_on(self) -> bool:
+        return self._learner_ok() and bool(getattr(self.cfg, "learning_enabled", True))
+
+    def _learn_ctx_extra(self, c: "_Candidate", f: Any, base_min: float) -> Dict[str, Any]:
+        """Zusatz-Kontext für den Lerner (Verwaltung wie live, Einstellungen, Spread)."""
+        cfg = self.cfg
+        extra: Dict[str, Any] = dict(self.learn_extra or {})
+        extra.update(
+            mgmt={"be_on": bool(getattr(cfg, "breakeven_enabled", True)),
+                  "trail_on": bool(getattr(cfg, "trailing_enabled", True)),
+                  "ts_on": bool(getattr(cfg, "time_stop_enabled", True))},
+            min_rr=self.params.min_rr, caution=self.params.level,
+            lot_mode=str(getattr(cfg, "lot_mode", "risk") or "risk"), base_min=base_min)
+        if f is not None:
+            try:
+                extra["spread"] = max(0.0, float(f.ask) - float(f.bid))
+            except (TypeError, ValueError, AttributeError):
+                pass
+        return extra
+
+    def _learn_signal(self, c: "_Candidate", f: Any, news: Any, now: float, open_exp: bool = True,
+                      base_min: float = 0.0) -> None:
+        """Einmal je bestätigtem Kandidaten: Kontext + Empfehlung berechnen und – wenn auch ein
+        Schattentrade geöffnet wurde (bzw. ohne Schattenhandel) – die Erfahrung anlegen."""
+        if not self._learner_ok() or c.learned:
             return
         c.learned = True
         plan = c.plan
         try:
             lvl = str(getattr(news, "level", "NORMAL") or "NORMAL").upper() if news is not None else "NORMAL"
             ctx = self.learner.context_of(plan, f, self.trend.states(), lvl, c.session, now)
+            ctx.update(self._learn_ctx_extra(c, f, base_min))
             c.advice = self.learner.advise(c.model, c.side, ctx)
-            if f is not None:
+            if f is not None and open_exp:
                 entry = f.ask if c.side == "BUY" else f.bid
                 self.learner.on_signal(c.model, c.side, entry, plan.sl_dist, plan.tp_dist, plan.sl_dist,
                                        plan.tp_dist, ctx, now, c.timeout_sec, applied=c.advice)
+            self._learn_err_count = 0
         except Exception as exc:  # pragma: no cover
             c.advice = None
             self._learn_error("Lernen (Signal) fehlgeschlagen", exc)
+
+    def _variant_live(self, model: str, slf: float, tpf: float, need: int, window: int = 30) -> Tuple[bool, List[float]]:
+        """Variante wie ein eigenes Modell prüfen (gleiches Schatten-Gate wie das Modell selbst)."""
+        try:
+            rv = [float(r) for r in (self.learner.variant_r_values(model, slf, tpf, window) or [])]
+        except Exception:
+            return False, []
+        rv = [r for r in rv if math.isfinite(r)]
+        if len(rv) < max(1, need):
+            return False, rv
+        last = rv[-SHADOW_WINDOW:]
+        mean = sum(last) / len(last)
+        wr = sum(1 for r in last if r > 0) / len(last)
+        rr_v = max(1e-9, tpf / slf)
+        return mean > SHADOW_MIN_EXPECTANCY and wr >= 1.0 / (1.0 + rr_v) + SHADOW_WINRATE_MARGIN, rv
 
     def _apply_learning(self, c: "_Candidate", plan: Any, weighted: float, need: float) -> Tuple[Any, Optional[Decision]]:
         """Gelerntes auf den LIVE-Plan anwenden. Rückgabe (Plan, Ablehnung oder None)."""
@@ -640,22 +693,49 @@ class TradeGovernor:
         try:
             slf = float(getattr(adv, "sl_factor", 1.0) or 1.0)
             tpf = float(getattr(adv, "tp_factor", 1.0) or 1.0)
+            lm = float(getattr(adv, "risk_mult", 1.0) or 1.0)
         except (TypeError, ValueError):
-            slf = tpf = 1.0
+            slf = tpf = lm = 1.0
         if not (math.isfinite(slf) and math.isfinite(tpf)):
             slf = tpf = 1.0
-        slf, tpf = max(0.75, min(1.5, slf)), max(0.75, min(2.0, tpf))
+        lm = max(0.5, min(1.0, lm)) if math.isfinite(lm) else 1.0
+        # Grenzen (doppelt gesichert): Stop nur weiter (1-1,5x), Ziel mind. so weit wie der Stop (bis 2x)
+        slf = max(1.0, min(1.5, slf))
+        tpf = max(slf, min(2.0, tpf))
+        if str(getattr(self.cfg, "lot_mode", "risk")) != "risk" or not bool(getattr(self.cfg, "learning_sltp", True)):
+            slf = tpf = 1.0
         details = dict(getattr(plan, "details", {}) or {})
         details["learn_adj"] = round(adj, 3)
+        details["learn_risk_mult"] = lm
+        if lm < 1.0:
+            notes.append("halber Einsatz (gelernt)")
+        skip = ""
         if (abs(slf - 1.0) > 1e-9 or abs(tpf - 1.0) > 1e-9) and plan.sl_dist > 0:
             sl, tp = plan.sl_dist * slf, plan.tp_dist * tpf
-            if tp / sl >= self.params.min_rr - 1e-9:
+            atr = float(details.get("atr") or 0.0)
+            cap = 99.0
+            try:
+                from learner import SL_CAP_ATR
+                cap = float(SL_CAP_ATR.get(c.model, 3.0))
+            except Exception:
+                pass
+            max_cost = details.get("max_cost")
+            if tp / sl < self.params.min_rr - 1e-9:
+                skip = "CRV zu klein"
+            elif max_cost is not None and float(details.get("cost", 0.0) or 0.0) / tpf > float(max_cost) + 1e-12:
+                skip = "Spread zu teuer"
+            elif atr > 0 and sl > cap * atr + 1e-9:
+                skip = "Stop zu weit"
+            elif self.params.shadow_quality and self.params.shadow_min_samples > 0 and \
+                    not self._variant_live(c.model, slf, tpf, self.params.shadow_min_samples)[0]:
+                skip = "Variante im Schatten noch nicht bewährt"
+            if skip:
+                notes = [n for n in notes if "Stop" not in n and "Ziel" not in n]
+                notes.append(f"SL/TP-Anpassung übersprungen ({skip})")
+                plan = replace(plan, details=details)
+            else:
                 details.update(base_sl=plan.sl_dist, base_tp=plan.tp_dist, sl_factor=slf, tp_factor=tpf)
                 plan = replace(plan, sl_dist=sl, tp_dist=tp, details=details)
-            else:
-                notes = [n for n in notes if "Stop" not in n and "Ziel" not in n]
-                notes.append("SL/TP-Anpassung übersprungen (CRV zu klein)")
-                plan = replace(plan, details=details)
         else:
             plan = replace(plan, details=details)
         plan.details["learned"] = notes
@@ -873,12 +953,15 @@ class TradeGovernor:
             self._cand = None
             return Decision(False, f"Signal {c.side} {c.model}: Setup schon genutzt", key="Setup genutzt",
                             min_score=base_min)
+        opened = False
         if p.shadow_quality and not self.shadow.has_open(c.model) and f is not None:
             entry = f.ask if c.side == "BUY" else f.bid
-            if self.shadow.open_trade(c.model, c.side, entry, plan.sl_dist, plan.tp_dist, now, c.timeout_sec,
-                                      c.session) and setup:
+            opened = self.shadow.open_trade(c.model, c.side, entry, plan.sl_dist, plan.tp_dist, now, c.timeout_sec,
+                                            c.session)
+            if opened and setup:
                 self.mark_used(setup, now)
-        self._learn_signal(c, f, news, now)
+        if not c.learned:
+            self._learn_signal(c, f, news, now, open_exp=opened or not p.shadow_quality, base_min=base_min)
 
         weighted = float(details.get("weighted", plan.score))
         op = self._operational(now, news, c.side, weighted, base_min, model=c.model)
@@ -905,10 +988,19 @@ class TradeGovernor:
         except (TypeError, ValueError):
             factor = 1.0
         need = base_min + (NEWS_SCORE_BONUS if mult < 1.0 else 0.0)
-        plan, learned_block = self._apply_learning(c, plan, weighted, need)
+        try:
+            plan, learned_block = self._apply_learning(c, plan, weighted, need)
+        except Exception as exc:  # pragma: no cover - Lernen darf den Handel nie stören
+            self._learn_error("Lernen (Anwenden) fehlgeschlagen", exc)
+            plan, learned_block = c.plan, None
         if learned_block is not None:
             self._set_last(learned_block.reason, now)
             return learned_block
+        try:
+            learn_mult = float((getattr(plan, "details", {}) or {}).get("learn_risk_mult", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            learn_mult = 1.0
+        learn_mult = max(0.5, min(1.0, learn_mult)) if math.isfinite(learn_mult) else 1.0
         notes = []
         if mult < 1.0:
             notes.append("halbes Risiko wegen News")
@@ -920,7 +1012,7 @@ class TradeGovernor:
         d = Decision(True, f"Signal {c.side} {c.model} freigegeben (Score {_de_num(weighted)}, "
                            f"CRV {_de_num(plan.tp_dist / plan.sl_dist if plan.sl_dist else 0, 1)}"
                            f"{', ' + ', '.join(notes) if notes else ''})",
-                     risk_mult=mult * factor, min_score=min(0.95, need), key="Freigabe", plan=plan)
+                     risk_mult=mult * factor * learn_mult, min_score=min(0.95, need), key="Freigabe", plan=plan)
         self._set_last(d.reason, now)
         return d
 
@@ -983,7 +1075,7 @@ class TradeGovernor:
         return [float(r["r"]) for r in self.shadow.records if r.get("model") == model]
 
     def auto_risk(self, model: str, base_pct: float, score: Optional[float] = None,
-                  min_score: Optional[float] = None, cfg: Any = None) -> Tuple[float, str]:
+                  min_score: Optional[float] = None, cfg: Any = None, plan: Any = None) -> Tuple[float, str]:
         """Einsatz für einen Trade dieses Modells (siehe auto_risk_pct). Merkt sich das Ergebnis
         für den Snapshot (auto_risk.last_pct / last_reason)."""
         cfg = cfg if cfg is not None else self.cfg
@@ -994,8 +1086,18 @@ class TradeGovernor:
             pct, reason = float(base_pct), "Auto-Einsatz nur bei Positionsgröße 'Risiko pro Trade'"
         else:
             live = bool(p.shadow_quality) and self.shadow.gate(model, need)[0]
+            max_pct = float(getattr(cfg, "auto_risk_max_pct", 5.0) or 5.0)
             pct, reason, _ = auto_risk_pct(base_pct, self.model_r_values(model), live, need, score, min_score,
-                                           enabled, float(getattr(cfg, "auto_risk_max_pct", 5.0) or 5.0))
+                                           enabled, max_pct)
+            det = (getattr(plan, "details", None) or {}) if plan is not None else {}
+            slf, tpf = float(det.get("sl_factor", 1.0) or 1.0), float(det.get("tp_factor", 1.0) or 1.0)
+            if pct > base_pct + 1e-9 and (abs(slf - 1.0) > 1e-9 or abs(tpf - 1.0) > 1e-9) and self._learner_ok():
+                # gelernte SL/TP-Variante: Einsatz nie höher als das, was die Variante selbst belegt
+                live_v, rv = self._variant_live(model, slf, tpf, need, AUTO_RISK_WINDOW)
+                pct_v = auto_risk_pct(base_pct, rv, live_v, need, score, min_score, enabled, max_pct)[0] \
+                    if len(rv) >= need else float(base_pct)
+                if pct_v < pct:
+                    pct, reason = pct_v, f"Einsatz {de_pct(pct_v)} % (gelernte SL/TP-Variante – vorsichtig gerechnet)"
         self.last_risk_pct, self.last_risk_reason = pct, f"{model}: {reason}"
         self.last_risk_base = float(base_pct)
         return pct, reason

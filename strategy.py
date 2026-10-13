@@ -43,6 +43,7 @@ Jede Order ist eine Bracket-Order (SL + TP im selben Request).
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import re
 import time
 from collections import deque
@@ -235,8 +236,8 @@ class ScalpingEngine:
             shadow_path = LOGS_DIR / ("shadow_sim.jsonl" if sim else "shadow.jsonl")
         if guard_state_path is None:
             guard_state_path = LOGS_DIR / ("guard_state_sim.json" if sim else "guard_state.json")
-        if learn_path is None:
-            learn_path = LOGS_DIR / ("learner_sim.json" if sim else "learner.json")
+        if learn_path is None:   # neben den Schatten-Ergebnissen ablegen (gleicher Ordner)
+            learn_path = Path(shadow_path).parent / ("learner_sim.json" if sim else "learner.json")
         self.governor = TradeGovernor(cfg, data_path=shadow_path, state_path=guard_state_path, learn_path=learn_path)
         # News: Callable(now_unix) -> NewsAssessment | None (None = keine News-Bewertung)
         self.news_provider: Optional[Callable[[float], Any]] = None
@@ -695,7 +696,7 @@ class ScalpingEngine:
             return
         risk_mult = decision.risk_mult
         pct, note = self.governor.auto_risk(plan.model, float(self.cfg.risk_per_trade_pct), plan.weighted,
-                                            decision.min_score, self.cfg)
+                                            decision.min_score, self.cfg, plan=plan)
         plan.details["risk_pct"] = pct
         plan.details["risk_note"] = note
         self._set_decision(f"{decision.reason} – {note}", now)
@@ -873,6 +874,17 @@ class ScalpingEngine:
         outcome = None
         try:
             volume, why = self._size_for(plan, tick, risk_mult)
+            det = plan.details or {}
+            if volume <= 0 and why != "capital" and det.get("base_sl") and plan.sl_dist > float(det["base_sl"]) + 1e-12:
+                # gelernter, weiterer Stop passt nicht mehr ins Mindest-Lot -> mit dem Original-SL/TP handeln
+                base = dict(det)
+                base["learned"] = [n for n in (det.get("learned") or []) if "Stop" not in n and "Ziel" not in n] + \
+                    ["SL/TP-Anpassung übersprungen (Lot zu klein)"]
+                for k in ("sl_factor", "tp_factor"):
+                    base.pop(k, None)
+                plan = dataclasses.replace(plan, sl_dist=float(det["base_sl"]),
+                                           tp_dist=float(det.get("base_tp") or plan.tp_dist), details=base)
+                volume, why = self._size_for(plan, tick, risk_mult)
             if volume <= 0:
                 if why == "capital":
                     self._halt_capital("Restkapital reicht nicht mehr für die kleinste Lot-Größe")

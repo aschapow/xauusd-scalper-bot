@@ -685,9 +685,9 @@ class BotRuntime:
     def _learn_path(self, sim: bool) -> Path:
         return self.data_dir / ("learner_sim.json" if sim else "learner.json")
 
-    def _live_learner(self) -> Any:
+    def _live_learner(self, any_engine: bool = False) -> Any:
         engine = self.engine
-        if engine is None or not self._engine_live:
+        if engine is None or (not self._engine_live and not any_engine):
             return None
         return getattr(getattr(engine, "governor", None), "learner", None)
 
@@ -695,11 +695,17 @@ class BotRuntime:
         """Lern-Stand aus der Datei (Bot gestoppt) – nur lesen."""
         try:
             from learner import Learner
-            return Learner(self._learn_path(self._journal_key() == "sim"))
+            env = self.settings.get("env") or {}
+            return Learner(self._learn_path(self._journal_key() == "sim"),
+                           enabled=lambda: bool(env.get("LEARNING_ENABLED", True)),
+                           adjust_sltp=lambda: bool(env.get("LEARNING_SLTP", True)))
         except Exception:
             return None
 
     def _learning_info(self) -> Optional[Dict[str, Any]]:
+        def engine_gov(engine: Any) -> Any:
+            return getattr(engine, "governor", None)
+
         learner = self._live_learner()
         if learner is not None:
             try:
@@ -707,15 +713,22 @@ class BotRuntime:
                 if isinstance(snap, dict):
                     snap = dict(snap)
                     snap["running"] = True
+                    snap["sim"] = self._journal_key() == "sim"
+                    snap["learning_error"] = str(getattr(engine_gov(self.engine), "learning_error", "") or "")
                     self._learn_last = snap
+                    self._learn_last_key = self._journal_key()
                     return snap
             except Exception as exc:  # pragma: no cover
                 log.debug("Lern-Snapshot fehlgeschlagen: %r", exc)
+        if self._learn_last is not None and getattr(self, "_learn_last_key", None) != self._journal_key():
+            self._learn_last = None
         if self._learn_last is None:
             off = self._offline_learner()
             if off is not None:
                 try:
                     self._learn_last = dict(off.snapshot())
+                    self._learn_last["sim"] = self._journal_key() == "sim"
+                    self._learn_last_key = self._journal_key()
                 except Exception:
                     self._learn_last = None
         if self._learn_last is None:
@@ -743,7 +756,7 @@ class BotRuntime:
 
     async def learning_reset(self) -> Dict[str, Any]:
         """Gelerntes vergessen (aktuelles Konto bzw. Simulator)."""
-        learner = self._live_learner() or self._offline_learner()
+        learner = self._live_learner(any_engine=True) or self._offline_learner()
         if learner is None:
             return {"ok": False, "error": "Lernmodul nicht verfügbar"}
         try:
@@ -770,17 +783,34 @@ class BotRuntime:
             return {"enabled": False, "available": False, "state": f"Fehler: {exc}"}
 
     async def ai_analyze(self, reason: str = "manual") -> Dict[str, Any]:
+        """KI-Analyse starten. Manuell: läuft im Hintergrund (die Oberfläche wartet über den Snapshot),
+        täglich: wird abgewartet und danach per Telegram verschickt."""
         if self.ai is None:
             return {"ok": False, "error": "KI-Analyse ist nicht installiert (bitte install_app.sh neu ausführen)."}
         if not self.ai.enabled():
             return {"ok": False, "error": "KI-Analyse ist aus oder es fehlt der API-Schlüssel (Einstellungen → "
                                           "KI-Analyse)."}
+        st = self.ai.status()
+        if st.get("running"):
+            return {"ok": False, "error": "Analyse läuft bereits"}
+        if reason != "daily":
+            wait = int(st.get("next_manual_in") or 0)
+            if wait > 0:
+                return {"ok": False, "error": f"Bitte noch {max(1, -(-wait // 60))} Min. warten – höchstens eine "
+                                              "Analyse alle 10 Minuten"}
+            self._spawn(self._ai_run("manual"))
+            return {"ok": True, "message": "KI-Analyse läuft – das dauert meist 20–60 Sekunden.", "running": True}
+        return await self._ai_run("daily")
+
+    async def _ai_run(self, reason: str) -> Dict[str, Any]:
         try:
             ok, text = await self.ai.analyze(reason)
-        except Exception as exc:
+        except Exception as exc:  # pragma: no cover - analyze() wirft laut Vertrag nie
             return {"ok": False, "error": f"KI-Analyse fehlgeschlagen: {type(exc).__name__}"}
         if not ok:
+            log.warning("KI-Analyse: %s", text)
             return {"ok": False, "error": text}
+        log.info("KI-Analyse fertig (%s)", "täglich" if reason == "daily" else "auf Knopfdruck")
         if reason == "daily":
             self.telegram.ai_report(text)
         info = self._ai_info() or {}

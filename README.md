@@ -328,25 +328,29 @@ Entspannung. Pause = 2 × 1,5^(Schwere − 2) Minuten (Schwere 2 → 2 min, 4 �
 
 * **Erfahrungen sammeln:** Jedes bestätigte Signal (dieselben wie im Schattenhandel, max. 1 offenes je
   Methode) wird Tick für Tick bis zum Ende verfolgt – mit dem Original-SL/TP und 20 Varianten (Stop
-  0,75–1,5×, Ziel 0,75–2×). Gespeichert in `logs/learner.json` (Simulator: `logs/learner_sim.json`).
-* **Lage-Statistik:** Je Methode und Lage (Sitzung, mit/gegen M15-Trend, Schwankung, Spread-Anteil,
-  News, Konsens) ein vorsichtig geschätzter Durchschnitt in R (neuere Erfahrungen zählen mehr, kleine
-  Stichproben werden stark zur Null gezogen). Verliert eine Methode in einer Lage über genug Signale
-  deutlich, wird sie dort **live gesperrt** – im Schatten läuft sie weiter, damit die Sperre wieder
-  fallen kann, wenn es besser wird.
-* **Treffer-Modell:** Eine kleine logistische Regression schätzt die Gewinnchance je Signal. Sie wirkt
-  erst, wenn sie im laufenden Vorab-Test (vorhersagen, dann lernen) nachweislich besser ist als die
-  einfache Trefferquote der Methode.
-* **Stop/Ziel:** Eine SL/TP-Variante wird nur übernommen, wenn sie über viele Signale **gepaart** (dieselben
-  Signale) klar besser war; das Chance/Risiko-Minimum (MIN_RR) gilt weiter, der Geld-Einsatz je Trade
-  bleibt durch die risikobasierte Lot-Größe gleich.
-* **Grenzen:** Gelerntes wirkt nur auf den Live-Handel und macht den Bot wählerischer; es schaltet keine
-  Methode ein, handelt nie im News-Stopp und erhöht nie den Einsatz (der Auto-Einsatz rechnet mit dem
-  unveränderten Score). Fehler im Lernmodul stoppen nie den Handel. „Zurücksetzen“ in der Lernen-Karte
-  löscht das Gelernte.
-* **Ehrlich:** Lernen braucht viele Signale (Tage bis Wochen) und findet nur, was in den Daten steckt –
-  es macht aus einer Methode ohne Vorteil keine Gewinnmaschine. Die Regeln sind so streng gewählt, dass
-  sie bei reinem Zufall praktisch nie anschlagen.
+  0,75–1,5×, Ziel 0,75–2×), verwaltet wie live (Einstand, Trailing, Zeit-Stopp), gerechnet in
+  „Budget-R“ inkl. Spread und Schlupf. Gespeichert in `logs/learner.json` (Simulator: `logs/learner_sim.json`).
+* **Lagen:** Je Methode und Lage (Sitzung, mit/gegen M15-Trend, Schwankung, Spread-Anteil) eine vorsichtige
+  Statistik (neuere Erfahrungen zählen mehr). Erst wenn eine Methode in einer Lage über **mind. 20 Signale
+  an mind. 5 Tagen** eindeutig verliert (strenge Statistik-Hürde, Vergleich mit dem Rest), wird sie dort
+  live **gesperrt** bzw. nur mit **halbem Einsatz** gehandelt; im Schatten läuft sie weiter, damit die
+  Sperre wieder fallen kann. Verliert eine Methode insgesamt klar → halber Einsatz (nie Sperre).
+* **Stop/Ziel:** Nur weitere Stops (1–1,5×) mit mindestens genauso viel weiterem Ziel – Chance/Risiko und
+  Spread-Anteil werden nie schlechter. Übernommen erst nach mind. 60 Signalen an 8 Tagen mit klarem
+  Vorteil und einer anschließenden Probe über 20 Signale; schnelle Rückkehr, wenn es nicht mehr passt.
+  Nur bei Positionsgröße „Risiko pro Trade“ (dann bleibt der Geld-Einsatz gleich).
+* **Treffer-Modell:** Eine kleine logistische Regression schätzt die Gewinnchance. Sie wirkt erst nach
+  300 bewerteten Vorhersagen und nur, wenn sie nachweislich besser ist als die einfache Trefferquote –
+  und dann nur, um schwache Signale auszusortieren.
+* **Grenzen:** Gelerntes macht den Bot nur vorsichtiger (Sperre, halber Einsatz, weiterer Stop); es
+  schaltet keine Methode ein, handelt nie im News-Stopp und erhöht nie den Einsatz. Positives wird nur
+  angezeigt. Fehler im Lernmodul stoppen nie den Handel (nach 20 Fehlern pausiert das Lernen).
+  „Zurücksetzen“ in der Lernen-Karte löscht das Gelernte.
+* **Ehrlich:** Die Hürden sind so gewählt, dass sie bei reinem Zufall fast nie anschlagen (simuliert:
+  ca. 0,7 % fälschlich gesperrte gute Signale). Dafür braucht Lernen **Wochen** an Daten. Im 5-Tage-Rücktest
+  sammelt der Bot 332 Erfahrungen, nimmt aber noch keine Anpassung vor – Ergebnis identisch mit „ohne
+  Lernen“. Lernen macht aus einer Methode ohne Vorteil keine Gewinnmaschine; es schützt vor dem, was
+  nachweislich nicht funktioniert.
 
 ### KI-Analyse (optional, Claude)
 

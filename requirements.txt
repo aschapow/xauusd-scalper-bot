@@ -10,3 +10,7 @@ MetaTrader5>=5.0.45; sys_platform == "win32"
 
 # Optional für MT5_BACKEND=mt5linux (rpyc-Brücke) - bei Bedarf separat installieren:
 #   pip install mt5linux
+
+# Optional für die KI-Analyse mit Claude (ai_coach.py) - bewusst NICHT Pflicht: ohne das Paket läuft der
+# Bot normal, nur die KI-Analyse bleibt aus. 0.x-Reihe, weil anthropic 1.x Python >= 3.10 braucht:
+#   pip install 'anthropic>=0.40,<1'

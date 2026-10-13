@@ -473,14 +473,17 @@ SCHEMA: List[Dict[str, Any]] = [
     # --- Lernen (v5, learner.py) -------------------------------------------------------------
     _field("LEARNING_ENABLED", "Lernen", "Aus Erfahrung lernen",
            "Der Bot verfolgt jedes Signal ohne Geld mit und merkt sich, in welcher Lage welche Methode gewinnt "
-           "oder verliert. Gelerntes macht ihn nur wählerischer: Er lässt Signale in Lagen aus, in denen eine "
-           "Methode nachweislich verliert, und handelt dort erst wieder, wenn die Probe-Ergebnisse besser werden. "
-           "Er erhöht dadurch nie den Einsatz. Aus: Er sammelt weiter Erfahrung, wendet aber nichts an.",
+           "oder verliert. Gelerntes macht ihn nur vorsichtiger: In Lagen, in denen eine Methode über viele "
+           "Signale (mind. 20, an mind. 5 Tagen) eindeutig verliert, lässt er sie aus oder handelt sie mit halbem "
+           "Einsatz – und gibt die Lage wieder frei, wenn es besser wird. Er erhöht dadurch nie den Einsatz. "
+           "Aus: Er sammelt weiter Erfahrung, wendet aber nichts an.",
            "bool", _env_bool("LEARNING_ENABLED", True), enabled_if={"key": "STRATEGY_MODE", "value": "adaptive"}),
     _field("LEARNING_SLTP", "Lernen", "Stop-Loss/Ziel aus Erfahrung anpassen",
            "Für jedes Signal rechnet der Bot nebenbei 20 Varianten mit engerem/weiterem Stop und Ziel durch. "
-           "Zeigt sich über viele Signale eindeutig eine bessere Variante, nutzt er sie (Stop 0,75–1,5×, Ziel "
-           "0,75–2×; das Chance/Risiko-Minimum gilt weiter, der Geld-Einsatz je Trade bleibt gleich).",
+           "Zeigt sich über viele Signale (mind. 60, an mind. 8 Tagen) eindeutig eine bessere Variante, probiert er "
+           "sie über 20 weitere Signale aus und nutzt sie erst dann (nur weiterer Stop bis 1,5×, Ziel mind. genauso "
+           "viel weiter). Wirkt nur bei Positionsgröße „Risiko pro Trade“ – nur dann bleibt der Geld-Einsatz je "
+           "Trade gleich (Stop weiter → Lot kleiner).",
            "bool", _env_bool("LEARNING_SLTP", True),
            enabled_if={"STRATEGY_MODE": "adaptive", "LEARNING_ENABLED": True}),
 

@@ -494,6 +494,10 @@ if ! "$PY" -m pip install -q -r requirements.txt; then
         exit 1
     fi
 fi
+# Optional: KI-Analyse (Claude). Fehlt das Paket, läuft der Bot normal – nur die KI-Analyse bleibt aus.
+if ! "$PY" -m pip install -q "anthropic>=0.40,<1" >/dev/null 2>&1; then
+    yellow "Hinweis: KI-Paket (anthropic) nicht installiert – die optionale KI-Analyse bleibt aus."
+fi
 if ! "$PY" -c "import aiohttp, rich, dotenv" >/dev/null 2>&1; then
     red "Das Paket 'aiohttp' fehlt in .venv - bitte 'bash setup_mac.sh' erneut ausführen."
     exit 1

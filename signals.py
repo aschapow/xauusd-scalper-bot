@@ -1396,6 +1396,7 @@ class AdaptiveModel:
             "ref": f.bid if side == "BUY" else f.ask,
         }
         details.update(det)
+        details["max_cost"] = max_cost
         if not details.get("why"):
             details["why"] = self._default_why(model, side, f, details)
         return Plan(side, model, raw, sl, tp, details)
